@@ -13,3 +13,6 @@
 [submodule "sources/k0s"]
 	path = sources/k0s
 	url = https://github.com/k0sproject/k0s.git
+[submodule "sources/vyos"]
+	path = sources/vyos
+	url = https://github.com/AppMana/forks-vyos-1x-fix-wlb.git

@@ -2,6 +2,8 @@ package integration_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +11,25 @@ import (
 	"testing"
 	"time"
 )
+
+const (
+	vyosWLBTemplateRelPath = "data/templates/load-balancing/nftables-wlb.j2"
+	vyosWLBTemplateSHA256  = "cb5586b12460ae5d4ed4ca21f3a10ef54e150ad7293acb919f806d4d1560e7c1"
+)
+
+func verifyVyOSForkSource(t *testing.T) string {
+	t.Helper()
+	dir := source(t, "vyos")
+	data, err := os.ReadFile(filepath.Join(dir, vyosWLBTemplateRelPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != vyosWLBTemplateSHA256 {
+		t.Fatalf("vyos %s sha256 = %s; want %s", vyosWLBTemplateRelPath, got, vyosWLBTemplateSHA256)
+	}
+	return dir
+}
 
 // Gitlinks, not floating branches, define the component matrix. Local worktrees
 // may replace submodule directories only when their commits match those pins.
@@ -52,6 +73,7 @@ func TestComponentCheckBoundaries(t *testing.T) {
 	if os.Getenv("INTEGRATION_COMPONENT_TESTS") != "1" {
 		t.Skip("set INTEGRATION_COMPONENT_TESTS=1 and initialize pinned submodules")
 	}
+	verifyVyOSForkSource(t)
 	for _, tc := range []struct{ name, pkg, pattern string }{
 		{"calico", "./cni-plugin/pkg/plugin", "TestCheck|TestSandboxIPsForCheck|TestWorkloadEndpointIPsInEnabledPools|TestPodIPNetworksForCheck|TestKubernetesPodIPsInEnabledPools"},
 		{"containerd", "./internal/cri/server", "TestCheck|TestListPodSandbox.*Check|Test.*SandboxName|TestPodSandboxStatus"},
@@ -88,6 +110,7 @@ func TestLiveVyOSWAN(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_KUBERNETES_CNI") != "calico-bgp" {
 		t.Fatal("VyOS qualification requires calico-bgp")
 	}
+	verifyVyOSForkSource(t)
 	out := command(t, filepath.Join(source(t, "calico"), "hack", "appmana", "lab"), 87*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsWAN$", "-timeout=85m", ".")
 	if !strings.Contains(out, "--- PASS: TestLiveK0sWindowsWAN") || !strings.Contains(out, "VYOS_BGP_WAN_COMPLETE") {
 		t.Fatal("real VyOS BGP/WAN qualification did not complete")
