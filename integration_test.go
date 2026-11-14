@@ -91,7 +91,7 @@ func TestLiveWAN(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_CALICO_MEDIA") == "" {
 		t.Fatal("explicit offline media required; a skipped child test is not qualification")
 	}
-	out := command(t, filepath.Join(source(t, "calico"), "hack", "appmana", "lab"), 47*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsWAN$", "-timeout=45m", ".")
+	out := command(t, "lab", 47*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsWAN$", "-timeout=45m", ".")
 	if !strings.Contains(out, "--- PASS: TestLiveK0sWindowsWAN") {
 		t.Fatal("WAN qualification did not run")
 	}
@@ -111,7 +111,7 @@ func TestLiveVyOSWAN(t *testing.T) {
 		t.Fatal("VyOS qualification requires calico-bgp")
 	}
 	verifyVyOSForkSource(t)
-	out := command(t, filepath.Join(source(t, "calico"), "hack", "appmana", "lab"), 87*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsWAN$", "-timeout=85m", ".")
+	out := command(t, "lab", 87*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsWAN$", "-timeout=85m", ".")
 	if !strings.Contains(out, "--- PASS: TestLiveK0sWindowsWAN") || !strings.Contains(out, "VYOS_BGP_WAN_COMPLETE") {
 		t.Fatal("real VyOS BGP/WAN qualification did not complete")
 	}
@@ -137,9 +137,21 @@ func TestLivePrefixReplacement(t *testing.T) {
 			t.Fatalf("missing verified live input %s", key)
 		}
 	}
-	out := command(t, filepath.Join(source(t, "calico"), "hack", "appmana", "lab"), 67*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsNetwork$", "-timeout=65m", ".")
+	out := command(t, "lab", 67*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsNetwork$", "-timeout=65m", ".")
 	if !strings.Contains(out, "--- PASS: TestLiveK0sWindowsNetwork") || !strings.Contains(out, "PREFIX_ROTATION_COMPLETE") {
 		t.Fatal("native cluster and lifecycle consumer did not both complete")
+	}
+	t.Log(out)
+}
+
+func TestLiveUpgrade(t *testing.T) {
+	if os.Getenv("INTEGRATION_LIVE_UPGRADE") != "1" {
+		t.Skip("explicit isolated mixed-VM VyOS + Linux + Windows upgrade qualification required")
+	}
+	verifyVyOSForkSource(t)
+	out := command(t, "lab", 182*time.Minute, "go", "test", "-v", "-count=1", "-run", "^TestLiveK0sWindowsUpgrade$", "-timeout=180m", ".")
+	if !strings.Contains(out, "--- PASS: TestLiveK0sWindowsUpgrade") || !strings.Contains(out, "UPGRADE_QUALIFICATION_COMPLETE") {
+		t.Fatal("mixed-VM upgrade qualification did not complete")
 	}
 	t.Log(out)
 }
