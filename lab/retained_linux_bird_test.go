@@ -96,7 +96,11 @@ ip -6 route show proto bird exact 2001:db8:ffff::/64 | grep 'via '`
 				t.Fatal(err)
 			}
 			if time.Duration(seconds)*time.Second > maxWindowsMeshOutage {
-				t.Fatalf("routing deadline exceeded: ages %s; last observation: %v", ages, last)
+				diagnostic, observationErr := run(`pod=$(k0s kubectl --request-timeout=3s -n kube-system get pod -l k8s-app=calico-node --field-selector spec.nodeName=linux -o name)
+for cli in birdcl birdcl6; do
+  k0s kubectl --request-timeout=3s -n kube-system exec "$pod" -c calico-node -- "$cli" show status
+done`)
+				t.Fatalf("routing deadline exceeded: ages %s; last observation: %v; BIRD status: %s (%v)", ages, last, diagnostic, observationErr)
 			}
 		}
 		if output, err := run(routes); err == nil {
