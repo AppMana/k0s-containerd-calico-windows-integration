@@ -49,7 +49,7 @@ $old='.\calico-node.exe -felix'
 if (!$src.Contains($old)) {throw 'Unrecognized Felix entry point'}
 & ([scriptblock]::Create($src.Replace($old,'C:\LabQualification\service-egress-calico-node.exe -felix')))`
 	patch := map[string]any{"spec": map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []map[string]any{{
-		"name": "felix", "command": []string{"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"}, "args": []string{bootstrap},
+		"name": "felix", "command": []string{"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command"}, "args": []string{strings.ReplaceAll(bootstrap, "\n", "; ")},
 	}}}}}}
 	body, err := json.Marshal(patch)
 	if err != nil {
