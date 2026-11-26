@@ -106,3 +106,13 @@ separate deadline from workload readiness and bounded HTTP probes.
 This is an IPv4 scenario, not the complete dual-stack or storage matrix.
 An opted-out test is a skip, not qualification evidence. Investigation history
 and run results belong in commit messages.
+
+### Windows destination Service egress
+
+With the pinned mixed-OS VyOS fixture inputs configured, run the focused gate from this directory:
+
+```sh
+LABCONTAINERS_WINDOWS_SERVICE_EGRESS=1 GOWORK=off go test -v -count=1 -run '^TestLiveWindowsServiceEgress$' -timeout=90m .
+```
+
+The test runs the health matrix, applies an egress policy to the Windows probe and checks when the Linux-backed Service becomes reachable. It exercises translated TCP ports, UDP binding and the last UDP port in a 512-port relay range. To qualify a native candidate against the same offline images, set `LABCONTAINERS_WINDOWS_SERVICE_EGRESS_BINARY` to the cross-built `cmd/calico-windows` executable and `LABCONTAINERS_WINDOWS_SERVICE_EGRESS_SHA256` to its SHA-256. The harness verifies the binary inside the guest and waits for the candidate Felix process before probing. With those two variables unset it uses the Felix binary in the pinned image.

@@ -43,6 +43,13 @@ func TestLiveK0sWindowsWAN(t *testing.T) {
 	qualifyK0sWindowsNetwork(t, true)
 }
 
+func TestLiveWindowsServiceEgress(t *testing.T) {
+	if os.Getenv("LABCONTAINERS_WINDOWS_SERVICE_EGRESS") != "1" {
+		t.Skip("set LABCONTAINERS_WINDOWS_SERVICE_EGRESS=1 with the mixed-OS qualification inputs")
+	}
+	qualifyK0sWindowsNetworkMode(t, true, false, true)
+}
+
 func qualificationTopology(linux, windows *types.NodeDefinition, wanImage string) *core.Config {
 	config := &core.Config{Topology: &types.Topology{
 		Nodes: map[string]*types.NodeDefinition{"linux": linux, "windows": windows},
@@ -93,7 +100,7 @@ func TestQualificationWANIsExplicit(t *testing.T) {
 }
 
 func qualifyK0sWindowsNetwork(t *testing.T, wan bool) {
-	qualifyK0sWindowsNetworkMode(t, wan, false)
+	qualifyK0sWindowsNetworkMode(t, wan, false, false)
 }
 
 func TestLiveK0sWindowsRuntimeUpgradeBaseline(t *testing.T) {
@@ -106,7 +113,7 @@ func TestLiveK0sWindowsRuntimeUpgradeBaseline(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_KUBERNETES_CRASH_VERIFY") != "" {
 		t.Fatal("baseline preparation is not crash verification")
 	}
-	qualifyK0sWindowsNetworkMode(t, true, true)
+	qualifyK0sWindowsNetworkMode(t, true, true, false)
 }
 
 func validateIPv6Consumer(workload []byte, marker string, upgradeBaseline bool) error {
@@ -120,7 +127,7 @@ func validateIPv6Consumer(workload []byte, marker string, upgradeBaseline bool) 
 	return nil
 }
 
-func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline bool) {
+func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline, serviceEgress bool) {
 	vyosImage := ""
 	if wan {
 		vyosImage = os.Getenv("LABCONTAINERS_VYOS_IMAGE")
@@ -691,6 +698,18 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		}
 	}
 	health("baseline", wan)
+	if serviceEgress {
+		installServiceEgressCandidate(t, ctx, windows, linux)
+		data, err := os.ReadFile("windows-service-egress.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := linux.Put(ctx, "/tmp/windows-service-egress.sh", 0755, data); err != nil {
+			t.Fatal(err)
+		}
+		t.Log(string(run(linux, "bash", "/tmp/windows-service-egress.sh")))
+		return
+	}
 	verifyToR()
 	check(windows, linuxIP, "ok linux", false)
 	check(windows, linuxServiceIP, "ok linux", false)
