@@ -251,3 +251,28 @@ func TestImageVolumeLinuxImageScriptWritesAnOCIArchive(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyUpTimingMustBeMeasured(t *testing.T) {
+	if err := requireCopyUpTiming(map[string]string{"IV_COPYUP_WRITE_US": "812345", "IV_REWRITE_US": "12"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []map[string]string{
+		{"IV_COPYUP_WRITE_US": "0", "IV_REWRITE_US": "0"},
+		{"IV_COPYUP_WRITE_US": "", "IV_REWRITE_US": "1"},
+		{"IV_COPYUP_WRITE_US": "1.5", "IV_REWRITE_US": "1"},
+	} {
+		if err := requireCopyUpTiming(m); err == nil {
+			t.Fatalf("accepted %v", m)
+		}
+	}
+}
+
+func TestImageVolumeLinuxWriterClock(t *testing.T) {
+	out, err := exec.Command("bash", "-c", `t=${EPOCHREALTIME/./}; case $t in ''|*[!0-9]*) exit 1;; esac; echo $t`).Output()
+	if err != nil || len(strings.TrimSpace(string(out))) < 16 {
+		t.Fatalf("%q %v", out, err)
+	}
+	if !strings.Contains(imageVolumeLinuxWriter, "EPOCHREALTIME") {
+		t.Fatal("writer must use a microsecond clock")
+	}
+}

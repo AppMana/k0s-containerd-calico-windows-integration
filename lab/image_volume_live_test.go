@@ -139,7 +139,7 @@ const imageVolumeLinuxWriter = `
 set -eu
 original=$(head -c 2 /pristine/data/large.bin | od -An -tx1 | tr -d ' \n')
 test "$(head -c 2 /scratch/data/large.bin | od -An -tx1 | tr -d ' \n')" = "$original"
-now() { date +%s%N; }
+now() { t=${EPOCHREALTIME/./}; case $t in ''|*[!0-9]*) echo "no microsecond clock: $t" >&2; exit 1;; esac; echo "$t"; }
 t0=$(now); printf X | dd of=/scratch/data/large.bin bs=1 count=1 conv=notrunc 2>/dev/null; t1=$(now)
 printf Y | dd of=/scratch/data/large.bin bs=1 seek=1 count=1 conv=notrunc 2>/dev/null; t2=$(now)
 chmod 0600 /scratch/data/meta.bin; t3=$(now)
@@ -151,9 +151,9 @@ test ! -e /pristine/new.txt
 test "$(head -c 2 /pristine/data/large.bin | od -An -tx1 | tr -d ' \n')" = "$original"
 echo IV_ORIGINAL=$original
 echo IV_FILE_BYTES=$(stat -c %s /scratch/data/large.bin)
-echo IV_COPYUP_WRITE_US=$(( (t1 - t0) / 1000 ))
-echo IV_REWRITE_US=$(( (t2 - t1) / 1000 ))
-echo IV_CHMOD_US=$(( (t3 - t2) / 1000 ))
+echo IV_COPYUP_WRITE_US=$(( t1 - t0 ))
+echo IV_REWRITE_US=$(( t2 - t1 ))
+echo IV_CHMOD_US=$(( t3 - t2 ))
 `
 
 const imageVolumeLinuxPeer = `
@@ -214,8 +214,19 @@ public static class ImageVolumeWrite {
 '@
 [ImageVolumeWrite]::Enable('SeRestorePrivilege')
 [ImageVolumeWrite]::Enable('SeBackupPrivilege')
-$file = Get-ChildItem C:\scratch -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { -not $_.IsReadOnly } | Sort-Object Length -Descending | Select-Object -First 1
-$relative = $file.FullName.Substring('C:\scratch'.Length)
+"IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"
+"IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"
+$candidates = @(Get-ChildItem -LiteralPath C:\pristine -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable enumErrors | Where-Object { -not $_.IsReadOnly } | Sort-Object Length -Descending)
+"IV_PRISTINE_FILES=$($candidates.Count)"
+"IV_ENUM_ERRORS=$($enumErrors.Count)"
+$enumErrors | Select-Object -First 5 | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
+$file = $null
+foreach ($c in $candidates) {
+  $relative = $c.FullName.Substring('C:\pristine'.Length)
+  if (Test-Path -LiteralPath ('C:\scratch' + $relative) -PathType Leaf) { $file = Get-Item -LiteralPath ('C:\scratch' + $relative) -Force; break }
+}
+if (-not $file) { throw 'no image file is present in both the writable and the read-only volume' }
+"IV_LARGEST_PRISTINE=$($candidates[0].FullName) $($candidates[0].Length)"
 $read = { param($p) $s=[IO.File]::Open($p,'Open','Read','ReadWrite'); try { $b=New-Object byte[] 2; $null=$s.Read($b,0,2); [BitConverter]::ToString($b) } finally { $s.Dispose() } }
 $original = & $read ('C:\pristine' + $relative)
 if ((& $read $file.FullName) -ne $original) { throw 'scratch differs from the image before any write' }
@@ -277,7 +288,7 @@ func (l *imageVolumeLab) inPod(pod, container string, timeout time.Duration, scr
 	if strings.HasPrefix(pod, "iv-windows") {
 		argv = append(argv, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	} else {
-		argv = append(append(argv, "sh", "-c", script, "iv"), args...)
+		argv = append(append(argv, "bash", "-c", script, "iv"), args...)
 	}
 	return l.kubectl(timeout, argv...)
 }
@@ -375,10 +386,27 @@ func (l *imageVolumeLab) apply(d *appsv1.Deployment) {
 func (l *imageVolumeLab) measurements(out string) map[string]string {
 	l.t.Helper()
 	m, err := parseImageVolumeMeasurements(out)
+	if err == nil {
+		err = requireCopyUpTiming(m)
+	}
 	if err != nil {
 		l.t.Fatal(err)
 	}
 	return m
+}
+
+// A copy-up of a whole image file cannot take no time; zero means the clock
+// in the container had no sub-second resolution.
+func requireCopyUpTiming(m map[string]string) error {
+	for _, key := range []string{"IV_COPYUP_WRITE_US", "IV_REWRITE_US"} {
+		if _, err := strconv.ParseInt(m[key], 10, 64); err != nil {
+			return fmt.Errorf("%s=%q is not a microsecond count", key, m[key])
+		}
+	}
+	if v, _ := strconv.ParseInt(m["IV_COPYUP_WRITE_US"], 10, 64); v <= 0 {
+		return fmt.Errorf("copy-up of %s bytes measured %dus", m["IV_FILE_BYTES"], v)
+	}
+	return nil
 }
 
 func (l *imageVolumeLab) linuxCase() {
