@@ -66,6 +66,8 @@ mkdir -p "$dir/rootfs/data" "$dir/oci/blobs/sha256"
 head -c $((mib * 1048576)) /dev/urandom > "$dir/rootfs/data/large.bin"
 head -c $((mib * 1048576)) /dev/urandom > "$dir/rootfs/data/append.bin"
 printf 'image content\n' > "$dir/rootfs/data/hello.txt"
+printf 'settings v1\n' > "$dir/rootfs/data/settings.asset"
+printf 'obsolete\n' > "$dir/rootfs/data/obsolete.txt"
 tar --numeric-owner --owner=0 --group=0 -C "$dir/rootfs" -cf "$dir/blob" data
 rm -rf "$dir/rootfs"
 blob() {
@@ -185,6 +187,31 @@ append)
   head -c 4096 /dev/urandom > /tmp/block
   t0=$(now); cat /tmp/block >> /scratch/data/append.bin; t1=$(now)
   echo IV_US=$((t1 - t0)); echo IV_BLOCK=$(sha256sum /tmp/block | cut -d' ' -f1);;
+semantics)
+  t0=$(now)
+  mkdir /scratch/data/Resources
+  printf '{}\n' > /scratch/data/Resources/PerformanceTestRunInfo.json
+  printf 'replaced\n' > /tmp/UnityTempFile
+  python3 -c 'import errno, os, sys
+try:
+    os.rename("/tmp/UnityTempFile", "/scratch/data/hello.txt")
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EXDEV else "rename: %s" % e)
+sys.exit("rename across filesystems succeeded")'
+  mv -f /tmp/UnityTempFile /scratch/data/hello.txt
+  printf 'settings v2\n' > /scratch/data/.settings.asset.tmp
+  python3 -c 'import os; os.replace("/scratch/data/.settings.asset.tmp", "/scratch/data/settings.asset")'
+  printf 'guid: 0\n' > /scratch/data/settings.asset.meta
+  printf 'x' > /scratch/data/__Preservation; printf 'x' > /scratch/data/__Preservation.meta
+  rm /scratch/data/__Preservation /scratch/data/__Preservation.meta
+  rm /scratch/data/obsolete.txt
+  t1=$(now)
+  mkdir -p /scratch/Library/Artifacts
+  for i in $(seq 1 1000); do printf 'a%s' "$i" > /scratch/Library/Artifacts/$i; done
+  for i in $(seq 1 1000); do printf 'b%s' "$i" > /scratch/Library/Artifacts/$i.tmp; mv -f /scratch/Library/Artifacts/$i.tmp /scratch/Library/Artifacts/$i; done
+  for i in $(seq 1 2 1000); do rm /scratch/Library/Artifacts/$i; done
+  t2=$(now)
+  echo IV_SEMANTICS_US=$((t1 - t0)); echo IV_CHURN_US=$((t2 - t1));;
 writer)
   if touch /pristine/denied 2>/dev/null; then echo 'pristine volume is writable' >&2; exit 1; fi
   test "$(block /pristine/data/large.bin 262144)" = "$1"
@@ -192,16 +219,35 @@ writer)
   printf 'new\n' > /scratch/new.txt
   test ! -e /pristine/new.txt
   test "$(cat /pristine/data/hello.txt)" = "image content"
+  test "$(cat /pristine/data/settings.asset)" = "settings v1"
+  test -e /pristine/data/obsolete.txt
+  test ! -e /pristine/data/Resources
+  test ! -e /pristine/data/settings.asset.meta
+  test ! -e /pristine/Library
   echo IV_WRITER=ok;;
 peer)
   test "$(block /scratch/data/large.bin 262144)" = "$1"
   test "$(size /scratch/data/append.bin)" = "$2"
   test "$(cat /scratch/new.txt)" = new
+  test "$(cat /scratch/data/Resources/PerformanceTestRunInfo.json)" = '{}'
+  test "$(cat /scratch/data/hello.txt)" = replaced
+  test "$(cat /scratch/data/settings.asset)" = "settings v2"
+  test -e /scratch/data/settings.asset.meta
+  test ! -e /scratch/data/__Preservation && test ! -e /scratch/data/__Preservation.meta
+  test ! -e /scratch/data/obsolete.txt
+  test "$(ls /scratch/Library/Artifacts | wc -l)" = 500
+  test "$(cat /scratch/Library/Artifacts/1000)" = b1000
   echo IV_PEER=ok;;
 fresh)
   test "$(block /scratch/data/large.bin 262144)" = "$1"
   test "$(size /scratch/data/append.bin)" = "$2"
   test ! -e /scratch/new.txt
+  test "$(cat /scratch/data/hello.txt)" = "image content"
+  test "$(cat /scratch/data/settings.asset)" = "settings v1"
+  test -e /scratch/data/obsolete.txt
+  test ! -e /scratch/data/Resources
+  test ! -e /scratch/data/settings.asset.meta
+  test ! -e /scratch/Library
   echo IV_FRESH=ok;;
 esac
 `
@@ -280,9 +326,29 @@ switch ($op) {
  'original' { "IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"; "IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"; "IV_DATA_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; "IV_DATA_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; if((Block C:\scratch\data\large.bin $offset) -ne (Block C:\pristine\data\large.bin $offset)){throw 'scratch differs from the image'}; "IV_ORIGINAL=$(Block C:\pristine\data\large.bin $offset)"; "IV_APPEND_BYTES=$((Get-Item C:\pristine\data\append.bin).Length)" }
  'write' { Write4k C:\scratch\data\large.bin ([long]$a1) }
  'append' { Write4k C:\scratch\data\append.bin 0 -Append }
- 'writer' { $denied=$false; try { Set-Content -LiteralPath C:\pristine\denied.txt -Value x } catch { $denied=$true }; if(-not $denied){throw 'pristine volume is writable'}; if((Block C:\pristine\data\large.bin $offset) -ne $a1){throw 'pristine sees the write'}; if((Get-Item C:\pristine\data\append.bin).Length -ne [long]$a2){throw 'pristine sees the append'}; Set-Content -LiteralPath C:\scratch\new.txt -Value new -NoNewline; if(Test-Path C:\pristine\new.txt){throw 'pristine sees new.txt'}; 'IV_WRITER=ok' }
- 'peer' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'peer does not see the write'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'peer does not see the append'}; if((Get-Content -LiteralPath C:\scratch\new.txt -Raw) -ne 'new'){throw 'peer does not see new.txt'}; 'IV_PEER=ok' }
- 'fresh' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'replacement does not see the image'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'replacement sees the append'}; if(Test-Path C:\scratch\new.txt){throw 'replacement sees new.txt'}; 'IV_FRESH=ok' }
+ 'semantics' {
+   $w=[Diagnostics.Stopwatch]::StartNew()
+   New-Item -ItemType Directory C:\scratch\data\Resources | Out-Null
+   [IO.File]::WriteAllText('C:\scratch\data\Resources\PerformanceTestRunInfo.json','{}')
+   $tmp=Join-Path $env:TEMP UnityTempFile; [IO.File]::WriteAllText($tmp,'replaced')
+   try { [IO.File]::Replace($tmp,'C:\scratch\data\hello.txt',$null); "IV_CROSS_VOLUME_REPLACE=ok" } catch { "IV_CROSS_VOLUME_REPLACE=$($_.Exception.GetType().Name)"; Move-Item -LiteralPath $tmp -Destination C:\scratch\data\hello.txt -Force }
+   [IO.File]::WriteAllText('C:\scratch\data\.settings.asset.tmp','settings v2')
+   [IO.File]::Replace('C:\scratch\data\.settings.asset.tmp','C:\scratch\data\settings.asset',$null)
+   [IO.File]::WriteAllText('C:\scratch\data\settings.asset.meta','guid: 0')
+   [IO.File]::WriteAllText('C:\scratch\data\__Preservation','x'); [IO.File]::WriteAllText('C:\scratch\data\__Preservation.meta','x')
+   Remove-Item C:\scratch\data\__Preservation,C:\scratch\data\__Preservation.meta
+   Remove-Item C:\scratch\data\obsolete.txt
+   $w.Stop(); "IV_SEMANTICS_US=$([long]($w.Elapsed.Ticks/10))"
+   $w=[Diagnostics.Stopwatch]::StartNew()
+   $a='C:\scratch\Library\Artifacts'; New-Item -ItemType Directory $a | Out-Null
+   for($i=1;$i -le 1000;$i++){ [IO.File]::WriteAllText("$a\$i","a$i") }
+   for($i=1;$i -le 1000;$i++){ [IO.File]::WriteAllText("$a\$i.tmp","b$i"); [IO.File]::Replace("$a\$i.tmp","$a\$i",$null) }
+   for($i=1;$i -le 1000;$i+=2){ [IO.File]::Delete("$a\$i") }
+   $w.Stop(); "IV_CHURN_US=$([long]($w.Elapsed.Ticks/10))"
+ }
+ 'writer' { $denied=$false; try { Set-Content -LiteralPath C:\pristine\denied.txt -Value x } catch { $denied=$true }; if(-not $denied){throw 'pristine volume is writable'}; if((Block C:\pristine\data\large.bin $offset) -ne $a1){throw 'pristine sees the write'}; if((Get-Item C:\pristine\data\append.bin).Length -ne [long]$a2){throw 'pristine sees the append'}; Set-Content -LiteralPath C:\scratch\new.txt -Value new -NoNewline; if(Test-Path C:\pristine\new.txt){throw 'pristine sees new.txt'}; if((Get-Content -Raw C:\pristine\data\hello.txt) -ne "image content$([char]10)"){throw 'pristine hello changed'}; if((Get-Content -Raw C:\pristine\data\settings.asset) -ne "settings v1$([char]10)"){throw 'pristine settings changed'}; if(-not (Test-Path C:\pristine\data\obsolete.txt)){throw 'pristine lost obsolete.txt'}; if(Test-Path C:\pristine\data\Resources){throw 'pristine sees Resources'}; if(Test-Path C:\pristine\Library){throw 'pristine sees Library'}; 'IV_WRITER=ok' }
+ 'peer' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'peer does not see the write'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'peer does not see the append'}; if((Get-Content -LiteralPath C:\scratch\new.txt -Raw) -ne 'new'){throw 'peer does not see new.txt'}; if((Get-Content -Raw C:\scratch\data\Resources\PerformanceTestRunInfo.json) -ne '{}'){throw 'peer: Resources'}; if((Get-Content -Raw C:\scratch\data\hello.txt) -ne 'replaced'){throw 'peer: hello'}; if((Get-Content -Raw C:\scratch\data\settings.asset) -ne 'settings v2'){throw 'peer: settings'}; if(-not (Test-Path C:\scratch\data\settings.asset.meta)){throw 'peer: meta'}; if((Test-Path C:\scratch\data\__Preservation) -or (Test-Path C:\scratch\data\obsolete.txt)){throw 'peer: deleted files visible'}; if(@(Get-ChildItem C:\scratch\Library\Artifacts).Count -ne 500){throw 'peer: churn count'}; if((Get-Content -Raw C:\scratch\Library\Artifacts\1000) -ne 'b1000'){throw 'peer: churn content'}; 'IV_PEER=ok' }
+ 'fresh' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'replacement does not see the image'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'replacement sees the append'}; if(Test-Path C:\scratch\new.txt){throw 'replacement sees new.txt'}; if((Get-Content -Raw C:\scratch\data\hello.txt) -ne "image content$([char]10)"){throw 'replacement: hello'}; if((Get-Content -Raw C:\scratch\data\settings.asset) -ne "settings v1$([char]10)"){throw 'replacement: settings'}; if(-not (Test-Path C:\scratch\data\obsolete.txt)){throw 'replacement: obsolete'}; if((Test-Path C:\scratch\data\Resources) -or (Test-Path C:\scratch\Library)){throw 'replacement sees writes'}; 'IV_FRESH=ok' }
 }
 `
 
@@ -314,6 +380,8 @@ New-Item -ItemType Directory -Force $data,$blobs | Out-Null
 $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
 foreach($f in 'large','append'){ $s=[IO.File]::Create("$data\$f.bin"); try { for($i=0;$i -lt ($mib/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
 [IO.File]::WriteAllText("$data\hello.txt","image content`+"`n"+`")
+[IO.File]::WriteAllText("$data\settings.asset","settings v1`+"`n"+`")
+[IO.File]::WriteAllText("$data\obsolete.txt","obsolete`+"`n"+`")
 function Get($d) { $o = & $ctr --namespace k8s.io content get $d; if($LASTEXITCODE -ne 0){throw "content get $d"}; ($o -join "`+"`n"+`") }
 function Put($text) { $b=[Text.UTF8Encoding]::new($false).GetBytes($text); $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower(); [IO.File]::WriteAllBytes("$blobs\$h",$b); @{digest="sha256:$h"; size=$b.Length} }
 $line = & $ctr --namespace k8s.io images ls | Where-Object { ($_ -split '\s+')[0] -eq $base }
@@ -628,6 +696,8 @@ func (l *imageVolumeLab) linuxCase() {
 	written := l.sh(time.Minute, imageVolumeLinuxSpace, data, l.backend.FS)
 	l.report("linux", backend, "volume-space", imageVolumeResult{}, written)
 
+	semantics := l.linuxMeasured(func() map[string]string { return l.inPod(pod, "writer", 5*time.Minute, "semantics") })
+	l.report("linux", backend, "unity-semantics-and-1000-file-churn", semantics, semantics.Values)
 	l.inPod(pod, "writer", time.Minute, "writer", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.inPod(pod, "peer", time.Minute, "peer", first.Block, appendBytes)
 
@@ -702,6 +772,8 @@ func (l *imageVolumeLab) windowsCase() {
 	l.report("windows", "windows", "append-4k-to-2g", appended, nil)
 	l.report("windows", "windows", "volume-space", imageVolumeResult{}, space())
 	appendBytes := strconv.FormatInt(atoi(t, original, "IV_APPEND_BYTES")+4096, 10)
+	semantics := l.windowsMeasured(func() map[string]string { return l.inPod(pod, "writer", 10*time.Minute, "semantics") })
+	l.report("windows", "windows", "unity-semantics-and-1000-file-churn", semantics, semantics.Values)
 	l.inPod(pod, "writer", 2*time.Minute, "writer", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.inPod(pod, "peer", 2*time.Minute, "peer", first.Block, appendBytes)
 
