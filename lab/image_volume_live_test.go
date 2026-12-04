@@ -365,48 +365,33 @@ $w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSyste
 "IV_SYNC_US=$([long]($w.Elapsed.Ticks/10))"
 `
 
-// The Windows image volume image: servercore plus one layer holding the same
-// two 2 GiB random files and text file as the Linux image. The layer is a
-// Windows layer tar (Files/...), built with the OS tar, stacked on the
-// servercore layers already in the content store, and streamed into ctr.
-func imageVolumeWindowsImageScript(ctr, base string) string {
+// The Windows image volume image is built outside the qualification lab by
+// BuildKit from testdata/image-volume-windows/windows.Dockerfile, the same
+// recipe as the unity-plugin-overlay windows/amd64 image, and reaches the node
+// as an OCI archive split into parts on the offline media, since ISO 9660
+// files stop at 4 GiB. The parts are joined on C:, checked against the
+// archive digest from the media, and imported by ctr under the name its
+// index.json annotates.
+func imageVolumeWindowsImageScript(ctr string) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
-$ctr='%s'; $base='%s'; $name='%s'; $mib=%d
-$root='C:\ivimg'
-if(Test-Path $root){throw 'stale image build directory'}
-$data="$root\layer\Files\data"; $layout="$root\layout"; $blobs="$layout\blobs\sha256"
-New-Item -ItemType Directory -Force $data,$blobs,"$root\layer\Hives" | Out-Null
+$ctr='%s'
+$v=Get-Volume -FileSystemLabel LCQUAL; $media="$($v.DriveLetter):\"
+$want=(Get-Content -Raw ($media+'image-volume-windows.tar.sha256')).Trim().Split(' ')[0]
+$parts=@(Get-ChildItem -LiteralPath $media -Filter 'image-volume-windows.tar.part-*' | Sort-Object Name)
+if($parts.Count -lt 1){throw 'no image volume archive parts on the media'}
+$archive='C:\image-volume-windows.tar'
+if(Test-Path $archive){throw 'stale image volume archive'}
+$out=[IO.File]::Create($archive); try { foreach($p in $parts){ $in=[IO.File]::OpenRead($p.FullName); try { $in.CopyTo($out, 4194304) } finally { $in.Dispose() } } } finally { $out.Dispose() }
+$got=(Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+if($got -ne $want){throw "image volume archive digest $got, want $want"}
+"IV_ARCHIVE_SHA256=$got"
+"IV_ARCHIVE_PARTS=$($parts.Count)"
 "IV_FREE_BYTES_BEFORE=$((Get-PSDrive C).Free)"
-$rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
-foreach($f in 'large','append'){ $s=[IO.File]::Create("$data\$f.bin"); try { for($i=0;$i -lt ($mib/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
-[IO.File]::WriteAllText("$data\hello.txt","image content`+"`n"+`")
-[IO.File]::WriteAllText("$data\settings.asset","settings v1`+"`n"+`")
-[IO.File]::WriteAllText("$data\obsolete.txt","obsolete`+"`n"+`")
-function Get($d) { $o = & $ctr --namespace k8s.io content get $d; if($LASTEXITCODE -ne 0){throw "content get $d"}; ($o -join "`+"`n"+`") }
-function Put($text) { $b=[Text.UTF8Encoding]::new($false).GetBytes($text); $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower(); [IO.File]::WriteAllBytes("$blobs\$h",$b); @{digest="sha256:$h"; size=$b.Length} }
-$line = & $ctr --namespace k8s.io images ls | Where-Object { ($_ -split '\s+')[0] -eq $base }
-if(-not $line){throw "$base not in the image store"}
-$top=($line -split '\s+')[2]
-$doc=Get $top | ConvertFrom-Json
-if($doc.manifests){ $m=$doc.manifests | Where-Object { $_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' } | Select-Object -First 1; $manifest=Get $m.digest | ConvertFrom-Json } else { $manifest=$doc }
-$config=Get $manifest.config.digest | ConvertFrom-Json
-Push-Location "$root\layer"; tar.exe -cf "$root\layer.tar" Hives Files; if($LASTEXITCODE -ne 0){throw 'tar layer'}; Pop-Location
-Remove-Item -Recurse -Force "$root\layer"
-$layer=(Get-FileHash -Algorithm SHA256 "$root\layer.tar").Hash.ToLower(); $layerSize=(Get-Item "$root\layer.tar").Length
-Move-Item "$root\layer.tar" "$blobs\$layer"
-$config.rootfs.diff_ids = @($config.rootfs.diff_ids) + "sha256:$layer"
-$c=Put ($config | ConvertTo-Json -Depth 32 -Compress)
-$layers=@($manifest.layers) + [pscustomobject]@{mediaType='application/vnd.oci.image.layer.v1.tar'; digest="sha256:$layer"; size=$layerSize}
-$mf=Put ([pscustomobject]@{schemaVersion=2; mediaType='application/vnd.oci.image.manifest.v1+json'; config=[pscustomobject]@{mediaType='application/vnd.oci.image.config.v1+json'; digest=$c.digest; size=$c.size}; layers=$layers} | ConvertTo-Json -Depth 32 -Compress)
-$index=[pscustomobject]@{schemaVersion=2; manifests=@([pscustomobject]@{mediaType='application/vnd.oci.image.manifest.v1+json'; digest=$mf.digest; size=$mf.size; platform=[pscustomobject]@{architecture='amd64'; os='windows'; 'os.version'=$config.'os.version'}; annotations=[pscustomobject]@{'io.containerd.image.name'=$name}})}
-[IO.File]::WriteAllText("$layout\index.json", ($index | ConvertTo-Json -Depth 32 -Compress))
-[IO.File]::WriteAllText("$layout\oci-layout", '{"imageLayoutVersion":"1.0.0"}')
-cmd.exe /c "tar.exe -cf - -C $layout oci-layout index.json blobs | `+"`"+`"$ctr`+"`"+`" --namespace k8s.io images import --local --snapshotter windows -"
+& $ctr --namespace k8s.io images import --local --snapshotter windows $archive
 if($LASTEXITCODE -ne 0){throw 'image import'}
-Remove-Item -Recurse -Force $root
-"IV_LAYER=sha256:$layer"
+Remove-Item -Force $archive
 "IV_FREE_BYTES_AFTER=$((Get-PSDrive C).Free)"
-`, ctr, base, imageVolumeWindowsImage, imageVolumeLargeMiB)
+`, ctr)
 }
 
 type imageVolumeLab struct {
@@ -730,7 +715,7 @@ var windowsLayerSource = regexp.MustCompile(`-t windows-layer (\S+)`)
 func (l *imageVolumeLab) windowsCase() {
 	t := l.t
 	ctr := strings.Join(l.windowsCtr[:1], "")
-	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr, networkProbeWindowsImage))
+	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr))
 	l.report("windows", "windows", "image-build", imageVolumeResult{}, built)
 	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: "windows"}
 	if err := images.RequireReady(l.ctx, l.windows.Commands(), []string{imageVolumeWindowsImage}); err != nil {

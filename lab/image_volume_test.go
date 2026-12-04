@@ -352,7 +352,7 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	}
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
-		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`, networkProbeWindowsImage),
+		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`),
 		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-ops": imageVolumeVHDXOps, "vhdx-teardown": imageVolumeVHDXTeardown,
 	}
 	for name, script := range scripts {
