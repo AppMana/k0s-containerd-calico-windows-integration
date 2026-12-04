@@ -1,0 +1,253 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	native "github.com/k0sproject/k0s/pkg/apis/k0s/v1beta1"
+	v1 "k8s.io/api/core/v1"
+)
+
+func TestK0sCandidateInputsAreExplicitAndVerified(t *testing.T) {
+	if c, err := readK0sCandidate(context.Background(), func(string) string { return "" }); err != nil || c != nil {
+		t.Fatal(c, err)
+	}
+	dir := t.TempDir()
+	source := strings.Repeat("ab", 20)
+	valid := k0sCandidate{Version: stockK0sVersion + ".appmana." + source[:7], SourceRevision: source, LinuxSHA256: strings.Repeat("1", 64), WindowsSHA256: strings.Repeat("2", 64)}
+	read := func(value any) (*k0sCandidate, error) {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "k0s-candidate.json")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		hash := fmt.Sprintf("%x", sha256.Sum256(data))
+		return readK0sCandidate(context.Background(), func(key string) string {
+			switch key {
+			case "LABCONTAINERS_K0S_CANDIDATE":
+				return path
+			case "LABCONTAINERS_K0S_CANDIDATE_SHA256":
+				return hash
+			}
+			return ""
+		})
+	}
+	candidate, err := read(valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tuple := qualificationCandidate("calico-bgp")
+	if err := candidate.apply(&tuple); err == nil {
+		t.Fatal("a candidate must only replace the stock-declarative k0s release")
+	}
+	if err := useStockBGP(&tuple); err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.apply(&tuple); err != nil {
+		t.Fatal(err)
+	}
+	if tuple.Linux.DistributionBinary.Version != valid.Version || tuple.Linux.DistributionBinary.SHA256 != valid.LinuxSHA256 ||
+		tuple.WindowsBinary.Version != valid.Version || tuple.WindowsBinary.SHA256 != valid.WindowsSHA256 ||
+		tuple.Linux.DistributionBinary.SourceRevision != source || tuple.WindowsBinary.SourceRevision != source {
+		t.Fatalf("candidate not pinned: %+v %+v", tuple.Linux.DistributionBinary, tuple.WindowsBinary)
+	}
+	for _, change := range []func(*k0sCandidate){
+		func(v *k0sCandidate) { v.Version = stockK0sVersion },
+		func(v *k0sCandidate) { v.Version = "v1.36.4+k0s.1.appmana." + source[:7] },
+		func(v *k0sCandidate) { v.Version = stockK0sVersion + ".appmana.nllb.4" },
+		func(v *k0sCandidate) { v.SourceRevision = strings.Repeat("cd", 20) },
+		func(v *k0sCandidate) { v.LinuxSHA256 = "" },
+		func(v *k0sCandidate) { v.WindowsSHA256 = strings.Repeat("Z", 64) },
+	} {
+		v := valid
+		change(&v)
+		c, err := read(v)
+		if err == nil {
+			stock := qualificationCandidate("calico-bgp")
+			if err := useStockBGP(&stock); err != nil {
+				t.Fatal(err)
+			}
+			err = c.apply(&stock)
+		}
+		if err == nil {
+			t.Fatalf("accepted invalid candidate: %+v", v)
+		}
+	}
+	if _, err := read(map[string]string{"version": valid.Version, "unexpected": "field"}); err == nil {
+		t.Fatal("accepted unknown field")
+	}
+}
+
+func TestImageVolumeWritableEnablesOnlyTheKubeletGate(t *testing.T) {
+	config := &native.ClusterConfig{Spec: &native.ClusterSpec{}}
+	enableImageVolumeWritable(config)
+	want := native.FeatureGates{{Name: "ImageVolumeWritable", Enabled: true, Components: []string{"kubelet"}}}
+	got, _ := json.Marshal(config.Spec.FeatureGates)
+	expected, _ := json.Marshal(want)
+	if string(got) != string(expected) {
+		t.Fatalf("feature gates %s, want %s", got, expected)
+	}
+	if v, found := config.Spec.FeatureGates.AsMap("kubelet")["ImageVolumeWritable"]; !found || !v {
+		t.Fatal("kubelet gate not enabled")
+	}
+	if _, found := config.Spec.FeatureGates.AsMap("kube-apiserver")["ImageVolumeWritable"]; found {
+		t.Fatal("the gate is kubelet-only")
+	}
+}
+
+func TestImageVolumeWorkloads(t *testing.T) {
+	for _, tc := range []struct {
+		os, image, volume, scratch, pristine string
+	}{
+		{"linux", upgradeLinuxImage, imageVolumeLinuxImage, "/scratch", "/pristine"},
+		{"windows", networkProbeWindowsImage, networkProbeWindowsImage, `C:\scratch`, `C:\pristine`},
+	} {
+		t.Run(tc.os, func(t *testing.T) {
+			d := imageVolumeDeployment(tc.os, tc.image, tc.volume)
+			if d.Name != "iv-"+tc.os || *d.Spec.Replicas != 1 || d.Spec.Template.Spec.NodeSelector["kubernetes.io/os"] != tc.os {
+				t.Fatalf("unexpected deployment: %+v", d.ObjectMeta)
+			}
+			volumes := map[string]v1.Volume{}
+			for _, v := range d.Spec.Template.Spec.Volumes {
+				volumes[v.Name] = v
+			}
+			for _, name := range []string{"scratch", "pristine"} {
+				v, ok := volumes[name]
+				if !ok || v.Image == nil || v.Image.Reference != tc.volume || v.Image.PullPolicy != v1.PullNever {
+					t.Fatalf("volume %s: %+v", name, v)
+				}
+			}
+			containers := d.Spec.Template.Spec.Containers
+			if len(containers) != 2 || containers[0].Name != "writer" || containers[1].Name != "peer" {
+				t.Fatalf("containers: %+v", containers)
+			}
+			mounts := func(c v1.Container) map[string]v1.VolumeMount {
+				m := map[string]v1.VolumeMount{}
+				for _, vm := range c.VolumeMounts {
+					m[vm.Name] = vm
+				}
+				return m
+			}
+			writer, peer := mounts(containers[0]), mounts(containers[1])
+			if w := writer["scratch"]; w.ReadOnly || w.MountPath != tc.scratch {
+				t.Fatalf("writer scratch: %+v", w)
+			}
+			if p := writer["pristine"]; !p.ReadOnly || p.MountPath != tc.pristine {
+				t.Fatalf("writer pristine: %+v", p)
+			}
+			if p := peer["scratch"]; p.ReadOnly || p.MountPath != tc.scratch {
+				t.Fatalf("peer scratch: %+v", p)
+			}
+			if _, ok := peer["pristine"]; ok {
+				t.Fatal("peer mounts only the shared writable volume")
+			}
+			for _, c := range containers {
+				if c.Image != tc.image || c.ImagePullPolicy != v1.PullNever {
+					t.Fatalf("container %s image: %s %s", c.Name, c.Image, c.ImagePullPolicy)
+				}
+			}
+		})
+	}
+}
+
+func TestParseImageVolumeMeasurements(t *testing.T) {
+	got, err := parseImageVolumeMeasurements("noise\nIV_COPYUP_WRITE_US=1500000\r\nIV_REWRITE_US=40\nIV_FILE=C:\\scratch\\x.dll\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["IV_COPYUP_WRITE_US"] != "1500000" || got["IV_REWRITE_US"] != "40" || got["IV_FILE"] != `C:\scratch\x.dll` || len(got) != 3 {
+		t.Fatalf("%v", got)
+	}
+	if _, err := parseImageVolumeMeasurements("IV_A=1\nIV_A=2\n"); err == nil {
+		t.Fatal("accepted a repeated measurement")
+	}
+	if _, err := parseImageVolumeMeasurements("nothing\n"); err == nil {
+		t.Fatal("accepted output without measurements")
+	}
+}
+
+func TestImageVolumeLinuxImageScriptWritesAnOCIArchive(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "build")
+	if out, err := exec.Command("sh", "-ec", imageVolumeLinuxImageScript, "build", dir, "1", imageVolumeLinuxImage).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v", out, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "image.tar" {
+		t.Fatalf("build directory holds %v (%v)", entries, err)
+	}
+	layout := filepath.Join(t.TempDir(), "layout")
+	if err := os.Mkdir(layout, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("tar", "-xf", filepath.Join(dir, "image.tar"), "-C", layout).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v", out, err)
+	}
+	type descriptor struct {
+		MediaType   string            `json:"mediaType"`
+		Digest      string            `json:"digest"`
+		Size        int64             `json:"size"`
+		Annotations map[string]string `json:"annotations"`
+	}
+	blob := func(d descriptor, v any) []byte {
+		data, err := os.ReadFile(filepath.Join(layout, "blobs", "sha256", strings.TrimPrefix(d.Digest, "sha256:")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("sha256:%x", sha256.Sum256(data)); got != d.Digest || int64(len(data)) != d.Size {
+			t.Fatalf("blob %s has digest %s and %d bytes", d.Digest, got, len(data))
+		}
+		if v != nil {
+			if err := json.Unmarshal(data, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return data
+	}
+	var index struct{ Manifests []descriptor }
+	data, err := os.ReadFile(filepath.Join(layout, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &index); err != nil || len(index.Manifests) != 1 || index.Manifests[0].Annotations["io.containerd.image.name"] != imageVolumeLinuxImage {
+		t.Fatalf("index %s (%v)", data, err)
+	}
+	var manifest struct {
+		Config descriptor
+		Layers []descriptor
+	}
+	blob(index.Manifests[0], &manifest)
+	var config struct {
+		OS, Architecture string
+		RootFS           struct {
+			DiffIDs []string `json:"diff_ids"`
+		}
+	}
+	blob(manifest.Config, &config)
+	if config.OS != "linux" || config.Architecture != "amd64" || len(manifest.Layers) != 1 || len(config.RootFS.DiffIDs) != 1 || config.RootFS.DiffIDs[0] != manifest.Layers[0].Digest {
+		t.Fatalf("config %+v layers %+v", config, manifest.Layers)
+	}
+	layer := filepath.Join(t.TempDir(), "layer.tar")
+	if err := os.WriteFile(layer, blob(manifest.Layers[0], nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("tar", "-tvf", layer).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v", out, err)
+	}
+	listing := string(out)
+	for _, want := range []string{" 1048576 ", "data/large.bin", "data/meta.bin", "data/hello.txt", "0/0"} {
+		if !strings.Contains(listing, want) {
+			t.Fatalf("layer lacks %q:\n%s", want, listing)
+		}
+	}
+}

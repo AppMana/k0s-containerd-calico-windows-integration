@@ -128,6 +128,10 @@ func validateIPv6Consumer(workload []byte, marker string, upgradeBaseline bool) 
 }
 
 func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline, serviceEgress bool) {
+	qualifyK0sWindowsNetworkModeWith(t, wan, upgradeBaseline, serviceEgress, false)
+}
+
+func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, serviceEgress, imageVolumes bool) {
 	vyosImage := ""
 	if wan {
 		vyosImage = os.Getenv("LABCONTAINERS_VYOS_IMAGE")
@@ -149,6 +153,9 @@ func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline, serviceEgr
 	externalRuntime, err := readWindowsRuntime(context.Background(), os.Getenv)
 	if err != nil {
 		t.Fatalf("Windows runtime inputs: %v", err)
+	}
+	if imageVolumes && externalRuntime == nil {
+		t.Fatal("image volume qualification requires the explicit Windows runtime under test")
 	}
 	if ipv6 == "1" && externalRuntime == nil {
 		t.Fatal("prefix qualification requires the explicit runtime under test, not bundled stock containerd")
@@ -210,6 +217,9 @@ func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline, serviceEgr
 		budget += 40 * time.Minute
 	}
 	if crashVerify == "1" {
+		budget += 40 * time.Minute
+	}
+	if imageVolumes {
 		budget += 40 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
@@ -499,6 +509,9 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 		t.Fatal(err)
 	}
 	configureQualificationIPv6(config)
+	if imageVolumes {
+		enableImageVolumeWritable(config)
+	}
 	if ipv6 == "1" {
 		// Declare host addressing before Calico observes or bridges either NIC.
 		// Never restore addresses or routes in response to a failed assertion.
@@ -698,6 +711,10 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		}
 	}
 	health("baseline", wan)
+	if imageVolumes {
+		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command}).qualify()
+		return
+	}
 	if serviceEgress {
 		installServiceEgressCandidate(t, ctx, windows, linux)
 		data, err := os.ReadFile("windows-service-egress.sh")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -54,6 +55,15 @@ func readQualificationTuple(getenv func(string) string) (qualificationTuple, err
 		}
 	default:
 		return tuple, fmt.Errorf("unknown k0s deployment mode %q", mode)
+	}
+	candidate, err := readK0sCandidate(context.Background(), getenv)
+	if err != nil {
+		return tuple, fmt.Errorf("k0s candidate: %w", err)
+	}
+	if candidate != nil {
+		if err := candidate.apply(&tuple); err != nil {
+			return tuple, err
+		}
 	}
 	if cni == matrix.CNICalicoBGP {
 		if err := verifyRRASSource(); err != nil {
