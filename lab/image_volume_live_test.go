@@ -375,7 +375,7 @@ $ctr='%s'; $base='%s'; $name='%s'; $mib=%d
 $root='C:\ivimg'
 if(Test-Path $root){throw 'stale image build directory'}
 $data="$root\layer\Files\data"; $layout="$root\layout"; $blobs="$layout\blobs\sha256"
-New-Item -ItemType Directory -Force $data,$blobs | Out-Null
+New-Item -ItemType Directory -Force $data,$blobs,"$root\layer\Hives" | Out-Null
 "IV_FREE_BYTES_BEFORE=$((Get-PSDrive C).Free)"
 $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
 foreach($f in 'large','append'){ $s=[IO.File]::Create("$data\$f.bin"); try { for($i=0;$i -lt ($mib/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
@@ -390,7 +390,7 @@ $top=($line -split '\s+')[2]
 $doc=Get $top | ConvertFrom-Json
 if($doc.manifests){ $m=$doc.manifests | Where-Object { $_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' } | Select-Object -First 1; $manifest=Get $m.digest | ConvertFrom-Json } else { $manifest=$doc }
 $config=Get $manifest.config.digest | ConvertFrom-Json
-Push-Location "$root\layer"; tar.exe -cf "$root\layer.tar" Files; if($LASTEXITCODE -ne 0){throw 'tar layer'}; Pop-Location
+Push-Location "$root\layer"; tar.exe -cf "$root\layer.tar" Hives Files; if($LASTEXITCODE -ne 0){throw 'tar layer'}; Pop-Location
 Remove-Item -Recurse -Force "$root\layer"
 $layer=(Get-FileHash -Algorithm SHA256 "$root\layer.tar").Hash.ToLower(); $layerSize=(Get-Item "$root\layer.tar").Length
 Move-Item "$root\layer.tar" "$blobs\$layer"
