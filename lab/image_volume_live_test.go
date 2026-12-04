@@ -23,28 +23,48 @@ import (
 
 // TestLiveImageVolumeWritable qualifies ImageVolumeWritable on the mixed-OS
 // cluster: the k0s candidate's kubelet with the gate on, its embedded Linux
-// containerd, and the Windows containerd candidate on the windows snapshotter.
+// containerd on the selected state filesystem and snapshotter, and, when
+// selected, the Windows containerd candidate on the windows snapshotter.
 func TestLiveImageVolumeWritable(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_IMAGE_VOLUME_WRITABLE") != "1" {
 		t.Skip("set LABCONTAINERS_IMAGE_VOLUME_WRITABLE=1 with the mixed-OS qualification inputs and a k0s candidate")
 	}
+	if _, err := readImageVolumeCases(os.Getenv); err != nil {
+		t.Fatal(err)
+	}
 	qualifyK0sWindowsNetworkModeWith(t, false, false, false, true)
 }
 
+func readImageVolumeCases(getenv func(string) string) (map[string]bool, error) {
+	cases := map[string]bool{}
+	for _, c := range strings.Split(getenv("LABCONTAINERS_IMAGE_VOLUME_CASES"), ",") {
+		switch c {
+		case "linux", "windows":
+			cases[c] = true
+		default:
+			return nil, fmt.Errorf("LABCONTAINERS_IMAGE_VOLUME_CASES must list linux and/or windows, not %q", c)
+		}
+	}
+	return cases, nil
+}
+
 const (
-	imageVolumeLinuxImage = "lab.local/image-volume:large"
-	imageVolumeLargeMiB   = 1024
+	imageVolumeLinuxImage   = "lab.local/image-volume:large"
+	imageVolumeWindowsImage = "lab.local/image-volume-windows:large"
+	imageVolumeLargeMiB     = 2048
+	// The partial write lands 1 GiB into the 2 GiB file.
+	imageVolumeWriteBlock = 262144
 )
 
 // imageVolumeLinuxImageScript writes an uncompressed single-layer OCI archive
-// to DIR/image.tar. The layer holds two random SIZE_MIB files, one to be
-// written in place and one to be chmodded, and a small text file.
+// to DIR/image.tar. The layer holds two random SIZE_MIB files, one written in
+// place and one appended to, and a small text file.
 const imageVolumeLinuxImageScript = `
 dir=$1 mib=$2 name=$3
 rm -rf "$dir"
 mkdir -p "$dir/rootfs/data" "$dir/oci/blobs/sha256"
 head -c $((mib * 1048576)) /dev/urandom > "$dir/rootfs/data/large.bin"
-head -c $((mib * 1048576)) /dev/urandom > "$dir/rootfs/data/meta.bin"
+head -c $((mib * 1048576)) /dev/urandom > "$dir/rootfs/data/append.bin"
 printf 'image content\n' > "$dir/rootfs/data/hello.txt"
 tar --numeric-owner --owner=0 --group=0 -C "$dir/rootfs" -cf "$dir/blob" data
 rm -rf "$dir/rootfs"
@@ -131,133 +151,194 @@ func parseImageVolumeMeasurements(out string) (map[string]string, error) {
 	return values, nil
 }
 
-// The writer measures in-place writes through the writable volume. The first
-// write to an image file copies it up; the second write to the same file is the
-// steady-state cost. chmod on the other large file is the metadata-only change
-// that metacopy=on would serve without copying data.
-const imageVolumeLinuxWriter = `
+// requireMicroseconds rejects a timing that is not a positive microsecond
+// count: zero means the clock had no sub-second resolution.
+func requireMicroseconds(m map[string]string, key string) (int64, error) {
+	v, err := strconv.ParseInt(m[key], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q is not a microsecond count", key, m[key])
+	}
+	if v <= 0 {
+		return 0, fmt.Errorf("%s measured %dus", key, v)
+	}
+	return v, nil
+}
+
+// The container side of each Linux operation. Writes are 4 KiB of random data;
+// each prints its duration and the SHA-256 of the block it wrote.
+const imageVolumeLinuxOps = `
 set -eu
-original=$(head -c 2 /pristine/data/large.bin | od -An -tx1 | tr -d ' \n')
-test "$(head -c 2 /scratch/data/large.bin | od -An -tx1 | tr -d ' \n')" = "$original"
 now() { t=${EPOCHREALTIME/./}; case $t in ''|*[!0-9]*) echo "no microsecond clock: $t" >&2; exit 1;; esac; echo "$t"; }
-t0=$(now); printf X | dd of=/scratch/data/large.bin bs=1 count=1 conv=notrunc 2>/dev/null; t1=$(now)
-printf Y | dd of=/scratch/data/large.bin bs=1 seek=1 count=1 conv=notrunc 2>/dev/null; t2=$(now)
-chmod 0600 /scratch/data/meta.bin; t3=$(now)
-printf 'modified\n' > /scratch/data/hello.txt
-printf 'new\n' > /scratch/new.txt
-if touch /pristine/denied 2>/dev/null; then echo 'pristine volume is writable' >&2; exit 1; fi
-test "$(cat /pristine/data/hello.txt)" = "image content"
-test ! -e /pristine/new.txt
-test "$(head -c 2 /pristine/data/large.bin | od -An -tx1 | tr -d ' \n')" = "$original"
-echo IV_ORIGINAL=$original
-echo IV_FILE_BYTES=$(stat -c %s /scratch/data/large.bin)
-echo IV_COPYUP_WRITE_US=$(( t1 - t0 ))
-echo IV_REWRITE_US=$(( t2 - t1 ))
-echo IV_CHMOD_US=$(( t3 - t2 ))
+block() { dd if="$1" bs=4096 skip="$2" count=1 2>/dev/null | sha256sum | cut -d' ' -f1; }
+size() { stat -c %s "$1"; }
+op=$1; shift
+case $op in
+original)
+  test "$(block /scratch/data/large.bin ` + "262144" + `)" = "$(block /pristine/data/large.bin 262144)"
+  echo IV_ORIGINAL=$(block /pristine/data/large.bin 262144)
+  echo IV_APPEND_BYTES=$(size /pristine/data/append.bin);;
+write)
+  head -c 4096 /dev/urandom > /tmp/block
+  t0=$(now); dd if=/tmp/block of=/scratch/data/large.bin bs=4096 seek="$1" count=1 conv=notrunc 2>/dev/null; t1=$(now)
+  echo IV_US=$((t1 - t0)); echo IV_BLOCK=$(sha256sum /tmp/block | cut -d' ' -f1);;
+append)
+  head -c 4096 /dev/urandom > /tmp/block
+  t0=$(now); cat /tmp/block >> /scratch/data/append.bin; t1=$(now)
+  echo IV_US=$((t1 - t0)); echo IV_BLOCK=$(sha256sum /tmp/block | cut -d' ' -f1);;
+writer)
+  if touch /pristine/denied 2>/dev/null; then echo 'pristine volume is writable' >&2; exit 1; fi
+  test "$(block /pristine/data/large.bin 262144)" = "$1"
+  test "$(size /pristine/data/append.bin)" = "$2"
+  printf 'new\n' > /scratch/new.txt
+  test ! -e /pristine/new.txt
+  test "$(cat /pristine/data/hello.txt)" = "image content"
+  echo IV_WRITER=ok;;
+peer)
+  test "$(block /scratch/data/large.bin 262144)" = "$1"
+  test "$(size /scratch/data/append.bin)" = "$2"
+  test "$(cat /scratch/new.txt)" = new
+  echo IV_PEER=ok;;
+fresh)
+  test "$(block /scratch/data/large.bin 262144)" = "$1"
+  test "$(size /scratch/data/append.bin)" = "$2"
+  test ! -e /scratch/new.txt
+  echo IV_FRESH=ok;;
+esac
 `
 
-const imageVolumeLinuxPeer = `
+// Node side: cumulative sectors written to the state disk and bytes used on it.
+const imageVolumeLinuxSample = `
 set -eu
-test "$(head -c 2 /scratch/data/large.bin)" = XY
-test "$(cat /scratch/data/hello.txt)" = modified
-test "$(cat /scratch/new.txt)" = new
-test "$(stat -c %a /scratch/data/meta.bin)" = 600
+dev=$(basename "$(readlink -f /dev/disk/by-id/virtio-lc-k0s-state)")
+set -- $(cat "/sys/block/$dev/stat")
+echo "IV_SECTORS=$7"
+echo "IV_USED=$(df -B1 --output=used /var/lib/k0s | tail -1 | tr -d ' ')"
 `
 
-const imageVolumeLinuxFresh = `
+const imageVolumeLinuxSync = `
 set -eu
-test "$(head -c 2 /scratch/data/large.bin | od -An -tx1 | tr -d ' \n')" = "$1"
-test "$(cat /scratch/data/hello.txt)" = "image content"
-test ! -e /scratch/new.txt
-test "$(stat -c %a /scratch/data/meta.bin)" != 600
+t0=$(date +%s%N); sync -f /var/lib/k0s; t1=$(date +%s%N)
+echo "IV_SYNC_US=$(( (t1 - t0) / 1000 ))"
 `
 
-// The Windows writer picks the image's largest writable file. Image files
-// are owned by TrustedInstaller, so the write opens with backup semantics under
-// SeRestorePrivilege, which ContainerAdministrator holds.
-const imageVolumeWindowsWriter = `$ErrorActionPreference='Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.IO;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class ImageVolumeWrite {
-  [StructLayout(LayoutKind.Sequential, Pack = 4)]
-  struct Privilege { public int Count; public long Luid; public int Attributes; }
-  [DllImport("advapi32.dll", SetLastError = true)]
-  static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern bool LookupPrivilegeValue(string system, string name, out long luid);
-  [DllImport("advapi32.dll", SetLastError = true)]
-  static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref Privilege state, int length, IntPtr previous, IntPtr returned);
-  [DllImport("kernel32.dll")]
-  static extern IntPtr GetCurrentProcess();
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-  public static void Enable(string name) {
-    IntPtr token;
-    if (!OpenProcessToken(GetCurrentProcess(), 0x28, out token)) throw new Win32Exception();
-    var p = new Privilege { Count = 1, Attributes = 2 };
-    if (!LookupPrivilegeValue(null, name, out p.Luid)) throw new Win32Exception();
-    if (!AdjustTokenPrivileges(token, false, ref p, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0) throw new Win32Exception();
-  }
-  public static void WriteByte(string path, long offset, byte value) {
-    var handle = CreateFile(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
-    if (handle.IsInvalid) throw new Win32Exception();
-    using (var stream = new FileStream(handle, FileAccess.Write)) {
-      stream.Seek(offset, SeekOrigin.Begin);
-      stream.WriteByte(value);
-    }
-  }
-}
-'@
-[ImageVolumeWrite]::Enable('SeRestorePrivilege')
-[ImageVolumeWrite]::Enable('SeBackupPrivilege')
-"IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"
-"IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"
-$candidates = @(Get-ChildItem -LiteralPath C:\pristine -Recurse -File -Force -ErrorAction SilentlyContinue -ErrorVariable enumErrors | Where-Object { -not $_.IsReadOnly } | Sort-Object Length -Descending)
-"IV_PRISTINE_FILES=$($candidates.Count)"
-"IV_ENUM_ERRORS=$($enumErrors.Count)"
-$enumErrors | Select-Object -First 5 | ForEach-Object { [Console]::Error.WriteLine($_.ToString()) }
-$file = $null
-foreach ($c in $candidates) {
-  $relative = $c.FullName.Substring('C:\pristine'.Length)
-  if (Test-Path -LiteralPath ('C:\scratch' + $relative) -PathType Leaf) { $file = Get-Item -LiteralPath ('C:\scratch' + $relative) -Force; break }
-}
-if (-not $file) { throw 'no image file is present in both the writable and the read-only volume' }
-"IV_LARGEST_PRISTINE=$($candidates[0].FullName) $($candidates[0].Length)"
-$read = { param($p) $s=[IO.File]::Open($p,'Open','Read','ReadWrite'); try { $b=New-Object byte[] 2; $null=$s.Read($b,0,2); [BitConverter]::ToString($b) } finally { $s.Dispose() } }
-$original = & $read ('C:\pristine' + $relative)
-if ((& $read $file.FullName) -ne $original) { throw 'scratch differs from the image before any write' }
-$w = [Diagnostics.Stopwatch]::StartNew(); [ImageVolumeWrite]::WriteByte($file.FullName, 0, 0x58); $w.Stop(); $copyup = $w.Elapsed
-$w = [Diagnostics.Stopwatch]::StartNew(); [ImageVolumeWrite]::WriteByte($file.FullName, 1, 0x59); $w.Stop(); $rewrite = $w.Elapsed
-Set-Content -LiteralPath C:\scratch\new.txt -Value new -NoNewline
-$denied = $false; try { Set-Content -LiteralPath C:\pristine\denied.txt -Value x } catch { $denied = $true }
-if (-not $denied) { throw 'pristine volume is writable' }
-if (Test-Path C:\pristine\new.txt) { throw 'pristine volume sees the scratch write' }
-if ((& $read ('C:\pristine' + $relative)) -ne $original) { throw 'pristine volume sees the scratch write' }
-"IV_FILE=$relative"
-"IV_ORIGINAL=$original"
-"IV_FILE_BYTES=$($file.Length)"
-"IV_COPYUP_WRITE_US=$([long]($copyup.Ticks / 10))"
-"IV_REWRITE_US=$([long]($rewrite.Ticks / 10))"
+// Function tracing of the copy-up path for the duration of one operation.
+// Each name is filtered on its own: a kernel without the symbol skips it.
+const imageVolumeTraceStart = `
+set -eu
+cd /sys/kernel/tracing
+echo 0 > tracing_on
+echo > trace
+echo nop > current_tracer
+echo > set_ftrace_filter
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data; do
+  echo "$f" >> set_ftrace_filter 2>/dev/null || true
+done
+echo "IV_TRACED=$(tr '\n' ' ' < set_ftrace_filter)"
+echo function > current_tracer
+echo 1 > tracing_on
 `
 
-func imageVolumeWindowsPeer(relative string) string {
-	return fmt.Sprintf(`$ErrorActionPreference='Stop'
-$s=[IO.File]::Open('C:\scratch%s','Open','Read','ReadWrite'); try { $b=New-Object byte[] 2; $null=$s.Read($b,0,2) } finally { $s.Dispose() }
-if ([BitConverter]::ToString($b) -ne '58-59') { throw ('peer reads ' + [BitConverter]::ToString($b)) }
-if ((Get-Content -LiteralPath C:\scratch\new.txt -Raw) -ne 'new') { throw 'peer does not see new.txt' }
-'IV_PEER=ok'`, relative)
-}
+const imageVolumeTraceStop = `
+set -eu
+cd /sys/kernel/tracing
+echo 0 > tracing_on
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data; do
+  echo "IV_CALLS_$(echo "$f" | tr a-z A-Z)=$(grep -E '^ +(dd|cat)-[0-9]+ ' trace | grep -c " $f <-" || true)"
+done
+echo nop > current_tracer
+echo > set_ftrace_filter
+echo > trace
+`
 
-func imageVolumeWindowsFresh(relative, original string) string {
+// Space the writable volume's own data holds: overlay upper directories and
+// btrfs subvolumes. On btrfs, exclusive bytes are what is not shared with the
+// image; on XFS, shared extents of the written file are reflinked from it.
+const imageVolumeLinuxSpace = `
+set -eu
+path=$1 fs=$2
+echo "IV_DU_BYTES=$(du -sb "$path" | cut -f1)"
+case $fs in
+btrfs)
+  set -- $(btrfs filesystem du -s --raw "$path" | tail -1)
+  echo "IV_BTRFS_TOTAL=$1"; echo "IV_BTRFS_EXCLUSIVE=$2"; echo "IV_BTRFS_SHARED=$3";;
+xfs)
+  for f in large append; do
+    test -e "$path/data/$f.bin" || continue
+    echo "IV_XFS_$(echo $f | tr a-z A-Z)_EXTENTS=$(filefrag -v "$path/data/$f.bin" | grep -cE '^ +[0-9]+:')"
+    echo "IV_XFS_$(echo $f | tr a-z A-Z)_SHARED=$(filefrag -v "$path/data/$f.bin" | grep -cE '^ +[0-9]+:.*shared')"
+  done;;
+esac
+`
+
+// The windows-layer view of an image volume is the image's Files tree.
+const imageVolumeWindowsOps = `$ErrorActionPreference='Stop'
+function Block($p, $o) { $s=[IO.File]::Open($p,'Open','Read','ReadWrite'); try { $b=New-Object byte[] 4096; $null=$s.Seek($o,'Begin'); $n=0; while($n -lt 4096){ $r=$s.Read($b,$n,4096-$n); if($r -le 0){throw 'short read'}; $n+=$r }; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower() } finally { $s.Dispose() } }
+function Write4k($p, $o, [switch]$Append) { $b=New-Object byte[] 4096; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); $w=[Diagnostics.Stopwatch]::StartNew(); $s=[IO.File]::Open($p,'Open','ReadWrite','ReadWrite'); try { if($Append){$null=$s.Seek(0,'End')} else {$null=$s.Seek($o,'Begin')}; $s.Write($b,0,4096) } finally { $s.Dispose() }; $w.Stop(); "IV_US=$([long]($w.Elapsed.Ticks/10))"; "IV_BLOCK=$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower())" }
+$offset = [long]1073741824
+$op, $a1, $a2 = $args
+switch ($op) {
+ 'original' { "IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"; "IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"; "IV_DATA_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; "IV_DATA_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; if((Block C:\scratch\data\large.bin $offset) -ne (Block C:\pristine\data\large.bin $offset)){throw 'scratch differs from the image'}; "IV_ORIGINAL=$(Block C:\pristine\data\large.bin $offset)"; "IV_APPEND_BYTES=$((Get-Item C:\pristine\data\append.bin).Length)" }
+ 'write' { Write4k C:\scratch\data\large.bin ([long]$a1) }
+ 'append' { Write4k C:\scratch\data\append.bin 0 -Append }
+ 'writer' { $denied=$false; try { Set-Content -LiteralPath C:\pristine\denied.txt -Value x } catch { $denied=$true }; if(-not $denied){throw 'pristine volume is writable'}; if((Block C:\pristine\data\large.bin $offset) -ne $a1){throw 'pristine sees the write'}; if((Get-Item C:\pristine\data\append.bin).Length -ne [long]$a2){throw 'pristine sees the append'}; Set-Content -LiteralPath C:\scratch\new.txt -Value new -NoNewline; if(Test-Path C:\pristine\new.txt){throw 'pristine sees new.txt'}; 'IV_WRITER=ok' }
+ 'peer' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'peer does not see the write'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'peer does not see the append'}; if((Get-Content -LiteralPath C:\scratch\new.txt -Raw) -ne 'new'){throw 'peer does not see new.txt'}; 'IV_PEER=ok' }
+ 'fresh' { if((Block C:\scratch\data\large.bin $offset) -ne $a1){throw 'replacement does not see the image'}; if((Get-Item C:\scratch\data\append.bin).Length -ne [long]$a2){throw 'replacement sees the append'}; if(Test-Path C:\scratch\new.txt){throw 'replacement sees new.txt'}; 'IV_FRESH=ok' }
+}
+`
+
+// Node side on Windows: cumulative bytes written to all physical disks and
+// bytes used on C:, after flushing every volume including container scratch.
+const imageVolumeWindowsSample = `$ErrorActionPreference='Stop'
+$d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"
+"IV_WRITTEN=$($d.DiskWriteBytesPersec)"
+"IV_USED=$((Get-PSDrive C).Used)"
+`
+
+const imageVolumeWindowsSync = `$ErrorActionPreference='Stop'
+$w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSystemType -eq 'NTFS' } | ForEach-Object { Write-VolumeCache -ObjectId $_.ObjectId -ErrorAction SilentlyContinue }; $w.Stop()
+"IV_SYNC_US=$([long]($w.Elapsed.Ticks/10))"
+`
+
+// The Windows image volume image: servercore plus one layer holding the same
+// two 2 GiB random files and text file as the Linux image. The layer is a
+// Windows layer tar (Files/...), built with the OS tar, stacked on the
+// servercore layers already in the content store, and streamed into ctr.
+func imageVolumeWindowsImageScript(ctr, base string) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
-$s=[IO.File]::Open('C:\scratch%s','Open','Read','ReadWrite'); try { $b=New-Object byte[] 2; $null=$s.Read($b,0,2) } finally { $s.Dispose() }
-if ([BitConverter]::ToString($b) -ne '%s') { throw ('replacement reads ' + [BitConverter]::ToString($b)) }
-if (Test-Path C:\scratch\new.txt) { throw 'replacement sees new.txt' }
-'IV_FRESH=ok'`, relative, original)
+$ctr='%s'; $base='%s'; $name='%s'; $mib=%d
+$root='C:\ivimg'
+if(Test-Path $root){throw 'stale image build directory'}
+$data="$root\layer\Files\data"; $layout="$root\layout"; $blobs="$layout\blobs\sha256"
+New-Item -ItemType Directory -Force $data,$blobs | Out-Null
+"IV_FREE_BYTES_BEFORE=$((Get-PSDrive C).Free)"
+$rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
+foreach($f in 'large','append'){ $s=[IO.File]::Create("$data\$f.bin"); try { for($i=0;$i -lt ($mib/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
+[IO.File]::WriteAllText("$data\hello.txt","image content`+"`n"+`")
+function Get($d) { $o = & $ctr --namespace k8s.io content get $d; if($LASTEXITCODE -ne 0){throw "content get $d"}; ($o -join "`+"`n"+`") }
+function Put($text) { $b=[Text.UTF8Encoding]::new($false).GetBytes($text); $h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower(); [IO.File]::WriteAllBytes("$blobs\$h",$b); @{digest="sha256:$h"; size=$b.Length} }
+$line = & $ctr --namespace k8s.io images ls | Where-Object { ($_ -split '\s+')[0] -eq $base }
+if(-not $line){throw "$base not in the image store"}
+$top=($line -split '\s+')[2]
+$doc=Get $top | ConvertFrom-Json
+if($doc.manifests){ $m=$doc.manifests | Where-Object { $_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' } | Select-Object -First 1; $manifest=Get $m.digest | ConvertFrom-Json } else { $manifest=$doc }
+$config=Get $manifest.config.digest | ConvertFrom-Json
+Push-Location "$root\layer"; tar.exe -cf "$root\layer.tar" Files; if($LASTEXITCODE -ne 0){throw 'tar layer'}; Pop-Location
+Remove-Item -Recurse -Force "$root\layer"
+$layer=(Get-FileHash -Algorithm SHA256 "$root\layer.tar").Hash.ToLower(); $layerSize=(Get-Item "$root\layer.tar").Length
+Move-Item "$root\layer.tar" "$blobs\$layer"
+$config.rootfs.diff_ids = @($config.rootfs.diff_ids) + "sha256:$layer"
+$c=Put ($config | ConvertTo-Json -Depth 32 -Compress)
+$layers=@($manifest.layers) + [pscustomobject]@{mediaType='application/vnd.oci.image.layer.v1.tar'; digest="sha256:$layer"; size=$layerSize}
+$mf=Put ([pscustomobject]@{schemaVersion=2; mediaType='application/vnd.oci.image.manifest.v1+json'; config=[pscustomobject]@{mediaType='application/vnd.oci.image.config.v1+json'; digest=$c.digest; size=$c.size}; layers=$layers} | ConvertTo-Json -Depth 32 -Compress)
+$index=[pscustomobject]@{schemaVersion=2; manifests=@([pscustomobject]@{mediaType='application/vnd.oci.image.manifest.v1+json'; digest=$mf.digest; size=$mf.size; platform=[pscustomobject]@{architecture='amd64'; os='windows'; 'os.version'=$config.'os.version'}; annotations=[pscustomobject]@{'io.containerd.image.name'=$name}})}
+[IO.File]::WriteAllText("$layout\index.json", ($index | ConvertTo-Json -Depth 32 -Compress))
+[IO.File]::WriteAllText("$layout\oci-layout", '{"imageLayoutVersion":"1.0.0"}')
+cmd.exe /c "tar.exe -cf - -C $layout oci-layout index.json blobs | `+"`"+`"$ctr`+"`"+`" --namespace k8s.io images import --local --snapshotter windows -"
+if($LASTEXITCODE -ne 0){throw 'image import'}
+Remove-Item -Recurse -Force $root
+"IV_LAYER=sha256:$layer"
+"IV_FREE_BYTES_AFTER=$((Get-PSDrive C).Free)"
+`, ctr, base, imageVolumeWindowsImage, imageVolumeLargeMiB)
 }
 
 type imageVolumeLab struct {
@@ -266,6 +347,8 @@ type imageVolumeLab struct {
 	linux, windows *client.Node
 	exec           func(*client.Node, time.Duration, ...string) *labv1.ExecResponse
 	windowsCtr     []string
+	backend        linuxStateBackend
+	cases          map[string]bool
 }
 
 func (l *imageVolumeLab) must(node *client.Node, timeout time.Duration, args ...string) string {
@@ -277,25 +360,44 @@ func (l *imageVolumeLab) must(node *client.Node, timeout time.Duration, args ...
 	return string(r.Stdout)
 }
 
+func (l *imageVolumeLab) sh(timeout time.Duration, script string, args ...string) map[string]string {
+	l.t.Helper()
+	return l.measurements(l.must(l.linux, timeout, append([]string{"bash", "-c", script, "iv"}, args...)...))
+}
+
+func (l *imageVolumeLab) ps(timeout time.Duration, script string) map[string]string {
+	l.t.Helper()
+	return l.measurements(l.must(l.windows, timeout, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script))
+}
+
 func (l *imageVolumeLab) kubectl(timeout time.Duration, args ...string) string {
 	l.t.Helper()
 	return l.must(l.linux, timeout, append([]string{"k0s", "kubectl", "--request-timeout=" + timeout.String()}, args...)...)
 }
 
-func (l *imageVolumeLab) inPod(pod, container string, timeout time.Duration, script string, args ...string) string {
+func (l *imageVolumeLab) inPod(pod, container string, timeout time.Duration, args ...string) map[string]string {
 	l.t.Helper()
 	argv := []string{"exec", pod, "-c", container, "--"}
 	if strings.HasPrefix(pod, "iv-windows") {
-		argv = append(argv, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+		argv = append(append(argv, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "& {"+imageVolumeWindowsOps+"}"), args...)
 	} else {
-		argv = append(append(argv, "bash", "-c", script, "iv"), args...)
+		argv = append(append(argv, "bash", "-c", imageVolumeLinuxOps, "iv"), args...)
 	}
-	return l.kubectl(timeout, argv...)
+	return l.measurements(l.kubectl(timeout, argv...))
+}
+
+func (l *imageVolumeLab) measurements(out string) map[string]string {
+	l.t.Helper()
+	m, err := parseImageVolumeMeasurements(out)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return m
 }
 
 func (l *imageVolumeLab) readyPod(app, not string) string {
 	l.t.Helper()
-	deadline := time.Now().Add(5 * time.Minute)
+	deadline := time.Now().Add(10 * time.Minute)
 	for {
 		var pods v1.PodList
 		out := l.kubectl(30*time.Second, "get", "pods", "-l", "app="+app, "-o", "json")
@@ -357,21 +459,6 @@ func (l *imageVolumeLab) one(keys []string, what string) string {
 	return keys[0]
 }
 
-func (l *imageVolumeLab) eventually(what string, check func() error) {
-	l.t.Helper()
-	deadline := time.Now().Add(3 * time.Minute)
-	for {
-		err := check()
-		if err == nil {
-			return
-		}
-		if time.Now().After(deadline) {
-			l.t.Fatalf("%s: %v", what, err)
-		}
-		time.Sleep(5 * time.Second)
-	}
-}
-
 func (l *imageVolumeLab) apply(d *appsv1.Deployment) {
 	l.t.Helper()
 	body, err := json.Marshal(d)
@@ -383,39 +470,118 @@ func (l *imageVolumeLab) apply(d *appsv1.Deployment) {
 	}
 }
 
-func (l *imageVolumeLab) measurements(out string) map[string]string {
-	l.t.Helper()
-	m, err := parseImageVolumeMeasurements(out)
-	if err == nil {
-		err = requireCopyUpTiming(m)
-	}
+func atoi(t *testing.T, m map[string]string, key string) int64 {
+	t.Helper()
+	v, err := strconv.ParseInt(m[key], 10, 64)
 	if err != nil {
-		l.t.Fatal(err)
+		t.Fatalf("%s=%q: %v", key, m[key], err)
 	}
-	return m
+	return v
 }
 
-// A copy-up of a whole image file cannot take no time; zero means the clock
-// in the container had no sub-second resolution.
-func requireCopyUpTiming(m map[string]string) error {
-	for _, key := range []string{"IV_COPYUP_WRITE_US", "IV_REWRITE_US"} {
-		if _, err := strconv.ParseInt(m[key], 10, 64); err != nil {
-			return fmt.Errorf("%s=%q is not a microsecond count", key, m[key])
+// result is one measured operation: its duration inside the container, the
+// flush that follows it on the node, and the bytes the node's disk took.
+type imageVolumeResult struct {
+	ContainerUS, SyncUS, WrittenBytes, UsedDelta int64
+	Block                                        string
+	Values                                       map[string]string
+}
+
+func (l *imageVolumeLab) report(osName, backend, op string, r imageVolumeResult, extra map[string]string) {
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	sortStrings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, " %s=%s", strings.ToLower(strings.TrimPrefix(k, "IV_")), extra[k])
+	}
+	l.t.Logf("IMAGE_VOLUME_RESULT os=%s backend=%s op=%s container_us=%d sync_us=%d device_written_bytes=%d used_delta_bytes=%d%s",
+		osName, backend, op, r.ContainerUS, r.SyncUS, r.WrittenBytes, r.UsedDelta, b.String())
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
-	if v, _ := strconv.ParseInt(m["IV_COPYUP_WRITE_US"], 10, 64); v <= 0 {
-		return fmt.Errorf("copy-up of %s bytes measured %dus", m["IV_FILE_BYTES"], v)
+}
+
+func (l *imageVolumeLab) linuxMeasured(op func() map[string]string) imageVolumeResult {
+	t := l.t
+	before := l.sh(time.Minute, imageVolumeLinuxSample)
+	m := op()
+	sync := l.sh(5*time.Minute, imageVolumeLinuxSync)
+	after := l.sh(time.Minute, imageVolumeLinuxSample)
+	r := imageVolumeResult{SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
+		WrittenBytes: (atoi(t, after, "IV_SECTORS") - atoi(t, before, "IV_SECTORS")) * 512,
+		UsedDelta:    atoi(t, after, "IV_USED") - atoi(t, before, "IV_USED")}
+	if _, ok := m["IV_US"]; ok {
+		us, err := requireMicroseconds(m, "IV_US")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ContainerUS = us
 	}
-	return nil
+	return r
+}
+
+func (l *imageVolumeLab) windowsMeasured(op func() map[string]string) imageVolumeResult {
+	t := l.t
+	before := l.ps(time.Minute, imageVolumeWindowsSample)
+	m := op()
+	sync := l.ps(5*time.Minute, imageVolumeWindowsSync)
+	after := l.ps(time.Minute, imageVolumeWindowsSample)
+	r := imageVolumeResult{SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
+		WrittenBytes: atoi(t, after, "IV_WRITTEN") - atoi(t, before, "IV_WRITTEN"),
+		UsedDelta:    atoi(t, after, "IV_USED") - atoi(t, before, "IV_USED")}
+	if _, ok := m["IV_US"]; ok {
+		us, err := requireMicroseconds(m, "IV_US")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ContainerUS = us
+	}
+	return r
+}
+
+// dataPath is where the writable volume's own data lives on the node: the
+// overlay upper directory, or the btrfs snapshotter's active subvolume.
+func (l *imageVolumeLab) linuxDataPath(key string) string {
+	t := l.t
+	out := strings.TrimSpace(l.must(l.linux, 10*time.Second, "findmnt", "-n", "-o", "FSTYPE,OPTIONS,FSROOT", "-M", key))
+	fields := strings.Fields(out)
+	if len(fields) != 3 {
+		t.Fatalf("mount at %s: %q", key, out)
+	}
+	if !strings.Contains(","+fields[1]+",", ",rw,") {
+		t.Fatalf("writable volume mounted %s", fields[1])
+	}
+	switch fields[0] {
+	case "overlay":
+		for _, o := range strings.Split(fields[1], ",") {
+			if dir, ok := strings.CutPrefix(o, "upperdir="); ok {
+				return dir
+			}
+		}
+	case "btrfs":
+		return "/var/lib/k0s" + fields[2]
+	}
+	t.Fatalf("unexpected mount at %s: %q", key, out)
+	return ""
 }
 
 func (l *imageVolumeLab) linuxCase() {
 	t := l.t
+	backend := l.backend.String()
 	ctr := []string{"k0s", "ctr", "-n", "k8s.io"}
+	t.Log(l.must(l.linux, time.Minute, "sh", "-c", "uname -r; cat /sys/module/overlay/parameters/metacopy; findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/k0s; command -v filefrag btrfs mkfs.xfs mkfs.btrfs || true; case "+l.backend.FS+" in xfs) xfs_info /var/lib/k0s;; btrfs) btrfs filesystem df /var/lib/k0s;; esac"))
 	const dir = "/var/lib/k0s/image-volume-build"
-	t.Log(l.must(l.linux, 10*time.Minute, "sh", "-ec", imageVolumeLinuxImageScript, "build", dir, strconv.Itoa(imageVolumeLargeMiB), imageVolumeLinuxImage))
-	images := runtimeimages.Images{Command: ctr, Snapshotter: "overlayfs"}
-	importCtx, cancel := context.WithTimeout(l.ctx, 10*time.Minute)
+	l.must(l.linux, 20*time.Minute, "sh", "-ec", imageVolumeLinuxImageScript, "build", dir, strconv.Itoa(imageVolumeLargeMiB), imageVolumeLinuxImage)
+	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.Snapshotter}
+	importCtx, cancel := context.WithTimeout(l.ctx, 20*time.Minute)
 	err := images.Import(importCtx, l.linux.Commands(), []string{dir + "/image.tar"}, false)
 	if err == nil {
 		err = images.RequireReady(importCtx, l.linux.Commands(), []string{imageVolumeLinuxImage})
@@ -425,68 +591,67 @@ func (l *imageVolumeLab) linuxCase() {
 		t.Fatalf("Linux image volume image: %v", err)
 	}
 	l.must(l.linux, time.Minute, "rm", "-rf", dir)
-	metacopy := strings.TrimSpace(l.must(l.linux, 10*time.Second, "cat", "/sys/module/overlay/parameters/metacopy"))
-	kernel := strings.TrimSpace(l.must(l.linux, 10*time.Second, "uname", "-r"))
+	l.must(l.linux, 5*time.Minute, "sync", "-f", "/var/lib/k0s")
+
+	idle := l.linuxMeasured(func() map[string]string { time.Sleep(10 * time.Second); return nil })
+	l.report("linux", backend, "idle-10s", idle, nil)
 
 	l.apply(imageVolumeDeployment("linux", upgradeLinuxImage, imageVolumeLinuxImage))
 	pod := l.readyPod("iv-linux", "")
-	key := l.one(l.snapshotKeys(l.linux, ctr, "overlayfs"), "Linux scratch snapshot")
-	mounts := l.must(l.linux, 10*time.Second, "cat", "/proc/mounts")
-	var upper string
-	for _, line := range strings.Split(mounts, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[1] != key {
-			continue
-		}
-		for _, o := range strings.Split(fields[3], ",") {
-			if dir, ok := strings.CutPrefix(o, "upperdir="); ok {
-				upper = dir
-			}
-		}
-		if !strings.Contains(","+fields[3]+",", ",rw,") {
-			t.Fatalf("writable volume mounted %s", fields[3])
-		}
-	}
-	if upper == "" {
-		t.Fatalf("no overlay mount at %s", key)
-	}
+	key := l.one(l.snapshotKeys(l.linux, ctr, l.backend.Snapshotter), "Linux scratch snapshot")
+	data := l.linuxDataPath(key)
+	original := l.inPod(pod, "writer", time.Minute, "original")
+	t.Logf("IMAGE_VOLUME_LINUX_ORIGINAL %v", original)
+	l.report("linux", backend, "mounted", imageVolumeResult{}, l.sh(time.Minute, imageVolumeLinuxSpace, data, l.backend.FS))
 
-	m := l.measurements(l.inPod(pod, "writer", 5*time.Minute, imageVolumeLinuxWriter))
-	l.inPod(pod, "peer", time.Minute, imageVolumeLinuxPeer)
-	usage := l.must(l.linux, time.Minute, "sh", "-ec", `du -sb "$1" | cut -f1; stat -c %s "$1/data/large.bin"; du -B1 "$1/data/meta.bin" | cut -f1; df -B1 --output=used /var/lib/k0s | tail -1`, "usage", upper)
-	before := strings.Fields(usage)
-	if len(before) != 4 {
-		t.Fatalf("usage: %q", usage)
-	}
-	t.Logf("IMAGE_VOLUME_LINUX kernel=%s metacopy=%s file_bytes=%s copyup_write_us=%s rewrite_us=%s chmod_us=%s upper_bytes=%s upper_large_bytes=%s upper_meta_allocated=%s state_used_bytes=%s",
-		kernel, metacopy, m["IV_FILE_BYTES"], m["IV_COPYUP_WRITE_US"], m["IV_REWRITE_US"], m["IV_CHMOD_US"], before[0], before[1], before[2], before[3])
-	if before[1] != m["IV_FILE_BYTES"] {
-		t.Fatalf("copy-up holds %s of %s bytes", before[1], m["IV_FILE_BYTES"])
-	}
-
-	l.kubectl(2*time.Minute, "delete", "pod", pod, "--wait=true")
-	fresh := l.readyPod("iv-linux", pod)
-	l.inPod(fresh, "writer", time.Minute, imageVolumeLinuxFresh, m["IV_ORIGINAL"])
-	l.eventually("old Linux scratch snapshot and upper directory reclaimed", func() error {
-		keys := l.snapshotKeys(l.linux, ctr, "overlayfs")
-		for _, k := range keys {
-			if k == key {
-				return fmt.Errorf("snapshot %s remains", key)
-			}
-		}
-		if len(keys) != 1 {
-			return fmt.Errorf("replacement scratch snapshots %v", keys)
-		}
-		if r := l.exec(l.linux, 10*time.Second, "test", "!", "-e", upper); r.ExitCode != 0 {
-			return fmt.Errorf("%s remains", upper)
-		}
-		if strings.Contains(l.must(l.linux, 10*time.Second, "cat", "/proc/mounts"), " "+key+" ") {
-			return fmt.Errorf("%s still mounted", key)
-		}
-		return nil
+	var trace map[string]string
+	first := l.linuxMeasured(func() map[string]string {
+		l.sh(time.Minute, imageVolumeTraceStart)
+		m := l.inPod(pod, "writer", 10*time.Minute, "write", strconv.Itoa(imageVolumeWriteBlock))
+		trace = l.sh(time.Minute, imageVolumeTraceStop)
+		return m
 	})
-	after := strings.TrimSpace(l.must(l.linux, 10*time.Second, "sh", "-c", "df -B1 --output=used /var/lib/k0s | tail -1"))
-	t.Logf("IMAGE_VOLUME_LINUX_RECLAIMED old_key=%s state_used_before=%s state_used_after=%s", key, before[3], after)
+	l.report("linux", backend, "first-write-4k-at-1g-of-2g", first, trace)
+	rewrite := l.linuxMeasured(func() map[string]string {
+		return l.inPod(pod, "writer", time.Minute, "write", "1")
+	})
+	l.report("linux", backend, "second-write-4k", rewrite, nil)
+	var appendTrace map[string]string
+	appended := l.linuxMeasured(func() map[string]string {
+		l.sh(time.Minute, imageVolumeTraceStart)
+		m := l.inPod(pod, "writer", 10*time.Minute, "append")
+		appendTrace = l.sh(time.Minute, imageVolumeTraceStop)
+		return m
+	})
+	l.report("linux", backend, "append-4k-to-2g", appended, appendTrace)
+	appendBytes := strconv.FormatInt(atoi(t, original, "IV_APPEND_BYTES")+4096, 10)
+	written := l.sh(time.Minute, imageVolumeLinuxSpace, data, l.backend.FS)
+	l.report("linux", backend, "volume-space", imageVolumeResult{}, written)
+
+	l.inPod(pod, "writer", time.Minute, "writer", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
+	l.inPod(pod, "peer", time.Minute, "peer", first.Block, appendBytes)
+
+	teardown := l.linuxMeasured(func() map[string]string {
+		return l.sh(10*time.Minute, `
+set -eu
+key=$1 data=$2 pod=$3 snapshotter=$4
+t0=$(date +%s%N)
+k0s kubectl delete pod "$pod" --wait=false >/dev/null
+until ! k0s ctr -n k8s.io snapshots --snapshotter "$snapshotter" ls | awk '{print $1}' | grep -qxF "$key"; do sleep 0.2; done
+t1=$(date +%s%N)
+until test ! -e "$data"; do sleep 0.2; done
+t2=$(date +%s%N)
+! grep -qF " $key " /proc/mounts
+echo "IV_SNAPSHOT_REMOVED_US=$(( (t1 - t0) / 1000 ))"
+echo "IV_DATA_REMOVED_US=$(( (t2 - t0) / 1000 ))"
+`, key, data, pod, l.backend.Snapshotter)
+	})
+	l.report("linux", backend, "teardown", teardown, teardown.Values)
+	fresh := l.readyPod("iv-linux", pod)
+	l.inPod(fresh, "writer", time.Minute, "fresh", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
+	if keys := l.snapshotKeys(l.linux, ctr, l.backend.Snapshotter); len(keys) != 1 || keys[0] == key {
+		t.Fatalf("replacement scratch snapshots %v (old %s)", keys, key)
+	}
 	l.kubectl(2*time.Minute, "delete", "deployment", "iv-linux", "--wait=true")
 }
 
@@ -494,7 +659,18 @@ var windowsLayerSource = regexp.MustCompile(`-t windows-layer (\S+)`)
 
 func (l *imageVolumeLab) windowsCase() {
 	t := l.t
-	l.apply(imageVolumeDeployment("windows", networkProbeWindowsImage, networkProbeWindowsImage))
+	ctr := strings.Join(l.windowsCtr[:1], "")
+	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr, networkProbeWindowsImage))
+	l.report("windows", "windows", "image-build", imageVolumeResult{}, built)
+	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: "windows"}
+	if err := images.RequireReady(l.ctx, l.windows.Commands(), []string{imageVolumeWindowsImage}); err != nil {
+		t.Fatal(err)
+	}
+
+	idle := l.windowsMeasured(func() map[string]string { time.Sleep(10 * time.Second); return nil })
+	l.report("windows", "windows", "idle-10s", idle, nil)
+
+	l.apply(imageVolumeDeployment("windows", networkProbeWindowsImage, imageVolumeWindowsImage))
 	pod := l.readyPod("iv-windows", "")
 	key := l.one(l.snapshotKeys(l.windows, l.windowsCtr, "windows"), "Windows scratch snapshot")
 	mountsOut := l.must(l.windows, time.Minute, append(append([]string(nil), l.windowsCtr...), "snapshots", "--snapshotter", "windows", "mounts", `C:\iv`, key)...)
@@ -503,45 +679,131 @@ func (l *imageVolumeLab) windowsCase() {
 		t.Fatalf("no windows-layer mount for %s: %s", key, mountsOut)
 	}
 	snapshotDir := source[1]
-	size := func() string {
-		return strings.TrimSpace(l.must(l.windows, time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-			fmt.Sprintf(`$ErrorActionPreference='Stop'; (Get-ChildItem -LiteralPath '%s' -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum`, snapshotDir)))
+	space := func() map[string]string {
+		return l.ps(time.Minute, fmt.Sprintf(`$ErrorActionPreference='Stop'; Get-ChildItem -LiteralPath '%s' -Recurse -File -Force | ForEach-Object { "IV_FILE_$($_.Name.ToUpper().Replace('.','_'))=$($_.Length)" }`, snapshotDir))
 	}
-	initial := size()
+	views := l.kubectl(2*time.Minute, "exec", pod, "-c", "writer", "--", "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+		`"IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"; "IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"; "IV_DATA_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; "IV_DATA_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"`)
+	t.Logf("IMAGE_VOLUME_WINDOWS_VIEWS %s", views)
+	original := l.inPod(pod, "writer", 2*time.Minute, "original")
+	l.report("windows", "windows", "mounted", imageVolumeResult{}, space())
 
-	m := l.measurements(l.inPod(pod, "writer", 15*time.Minute, imageVolumeWindowsWriter))
-	l.inPod(pod, "peer", time.Minute, imageVolumeWindowsPeer(m["IV_FILE"]))
-	written := size()
-	t.Logf("IMAGE_VOLUME_WINDOWS file=%s file_bytes=%s copyup_write_us=%s rewrite_us=%s snapshot=%s snapshot_bytes_before=%s snapshot_bytes_after=%s",
-		m["IV_FILE"], m["IV_FILE_BYTES"], m["IV_COPYUP_WRITE_US"], m["IV_REWRITE_US"], snapshotDir, initial, written)
-
-	l.kubectl(3*time.Minute, "delete", "pod", pod, "--wait=true")
-	fresh := l.readyPod("iv-windows", pod)
-	l.inPod(fresh, "writer", 2*time.Minute, imageVolumeWindowsFresh(m["IV_FILE"], m["IV_ORIGINAL"]))
-	l.eventually("old Windows scratch snapshot reclaimed", func() error {
-		keys := l.snapshotKeys(l.windows, l.windowsCtr, "windows")
-		for _, k := range keys {
-			if k == key {
-				return fmt.Errorf("snapshot %s remains", key)
-			}
-		}
-		if len(keys) != 1 {
-			return fmt.Errorf("replacement scratch snapshots %v", keys)
-		}
-		r := l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(`if (Test-Path -LiteralPath '%s') { exit 1 }`, snapshotDir))
-		if r.ExitCode != 0 {
-			return fmt.Errorf("%s remains", snapshotDir)
-		}
-		return nil
+	first := l.windowsMeasured(func() map[string]string {
+		return l.inPod(pod, "writer", 15*time.Minute, "write", "1073741824")
 	})
-	t.Logf("IMAGE_VOLUME_WINDOWS_RECLAIMED old_key=%s snapshot=%s", key, snapshotDir)
+	l.report("windows", "windows", "first-write-4k-at-1g-of-2g", first, nil)
+	rewrite := l.windowsMeasured(func() map[string]string {
+		return l.inPod(pod, "writer", 2*time.Minute, "write", "4096")
+	})
+	l.report("windows", "windows", "second-write-4k", rewrite, nil)
+	appended := l.windowsMeasured(func() map[string]string {
+		return l.inPod(pod, "writer", 15*time.Minute, "append")
+	})
+	l.report("windows", "windows", "append-4k-to-2g", appended, nil)
+	l.report("windows", "windows", "volume-space", imageVolumeResult{}, space())
+	appendBytes := strconv.FormatInt(atoi(t, original, "IV_APPEND_BYTES")+4096, 10)
+	l.inPod(pod, "writer", 2*time.Minute, "writer", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
+	l.inPod(pod, "peer", 2*time.Minute, "peer", first.Block, appendBytes)
+
+	teardown := l.windowsMeasured(func() map[string]string {
+		w := time.Now()
+		l.kubectl(time.Minute, "delete", "pod", pod, "--wait=false")
+		deadline := w.Add(5 * time.Minute)
+		for {
+			gone := true
+			for _, k := range l.snapshotKeys(l.windows, l.windowsCtr, "windows") {
+				gone = gone && k != key
+			}
+			if gone && l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(`if (Test-Path -LiteralPath '%s') { exit 1 }`, snapshotDir)).ExitCode == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("Windows scratch snapshot %s (%s) not reclaimed", key, snapshotDir)
+			}
+			time.Sleep(time.Second)
+		}
+		return map[string]string{"IV_RECLAIMED_WITHIN_US": strconv.FormatInt(time.Since(w).Microseconds(), 10)}
+	})
+	l.report("windows", "windows", "teardown", teardown, teardown.Values)
+	fresh := l.readyPod("iv-windows", pod)
+	l.inPod(fresh, "writer", 2*time.Minute, "fresh", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.kubectl(3*time.Minute, "delete", "deployment", "iv-windows", "--wait=true")
+
+	l.vhdxCase()
+}
+
+// vhdxCase prototypes a writable image volume as a VHDX differencing disk: a
+// base VHDX holding the image's files, and a child per pod. Copy-on-write is
+// at the virtual disk's block granularity, below NTFS. It is measured on the
+// node with the same operations as the container cases.
+const imageVolumeVHDXSetup = `$ErrorActionPreference='Stop'
+$root='C:\ivvhd'
+if(Test-Path $root){throw 'stale VHDX prototype directory'}
+New-Item -ItemType Directory -Force "$root\base","$root\child" | Out-Null
+function DiskPart($text) { $f="$root\dp.txt"; [IO.File]::WriteAllText($f,$text); $o = diskpart.exe /s $f; if($LASTEXITCODE -ne 0){throw ($o -join "`+"`n"+`")} }
+$w=[Diagnostics.Stopwatch]::StartNew()
+DiskPart "create vdisk file=$root\base.vhdx maximum=8192 type=expandable`+"`r`n"+`select vdisk file=$root\base.vhdx`+"`r`n"+`attach vdisk`+"`r`n"+`create partition primary`+"`r`n"+`format fs=ntfs quick label=ivbase`+"`r`n"+`assign mount=$root\base`+"`r`n"+`"
+New-Item -ItemType Directory "$root\base\data" | Out-Null
+$rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
+foreach($f in 'large','append'){ $s=[IO.File]::Create("$root\base\data\$f.bin"); try { for($i=0;$i -lt (%d/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
+DiskPart "select vdisk file=$root\base.vhdx`+"`r`n"+`select partition 1`+"`r`n"+`remove mount=$root\base`+"`r`n"+`detach vdisk`+"`r`n"+`"
+Set-ItemProperty "$root\base.vhdx" -Name IsReadOnly -Value $true
+$w.Stop()
+"IV_BASE_BUILD_US=$([long]($w.Elapsed.Ticks/10))"
+"IV_BASE_VHDX_BYTES=$((Get-Item $root\base.vhdx).Length)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+DiskPart "create vdisk file=$root\child.vhdx parent=$root\base.vhdx`+"`r`n"+`select vdisk file=$root\child.vhdx`+"`r`n"+`attach vdisk`+"`r`n"+`select partition 1`+"`r`n"+`assign mount=$root\child`+"`r`n"+`"
+$w.Stop()
+"IV_CHILD_ATTACH_US=$([long]($w.Elapsed.Ticks/10))"
+"IV_CHILD_VHDX_BYTES=$((Get-Item $root\child.vhdx).Length)"
+if(-not (Test-Path "$root\child\data\large.bin")){throw 'child does not show the base content'}
+`
+
+const imageVolumeVHDXOps = `$ErrorActionPreference='Stop'
+$op=$args[0]
+$b=New-Object byte[] 4096; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+$p = if($op -eq 'append'){'C:\ivvhd\child\data\append.bin'} else {'C:\ivvhd\child\data\large.bin'}
+$w=[Diagnostics.Stopwatch]::StartNew(); $s=[IO.File]::Open($p,'Open','ReadWrite','None'); try { if($op -eq 'append'){$null=$s.Seek(0,'End')} else {$null=$s.Seek([long]$args[1],'Begin')}; $s.Write($b,0,4096) } finally { $s.Dispose() }; $w.Stop()
+"IV_US=$([long]($w.Elapsed.Ticks/10))"
+"IV_CHILD_VHDX_BYTES=$((Get-Item C:\ivvhd\child.vhdx).Length)"
+`
+
+const imageVolumeVHDXTeardown = `$ErrorActionPreference='Stop'
+$root='C:\ivvhd'
+$w=[Diagnostics.Stopwatch]::StartNew()
+[IO.File]::WriteAllText("$root\dp.txt","select vdisk file=$root\child.vhdx`+"`r`n"+`select partition 1`+"`r`n"+`remove mount=$root\child`+"`r`n"+`detach vdisk`+"`r`n"+`")
+$o = diskpart.exe /s "$root\dp.txt"; if($LASTEXITCODE -ne 0){throw ($o -join "`+"`n"+`")}
+Remove-Item "$root\child.vhdx"
+$w.Stop()
+"IV_RECLAIM_US=$([long]($w.Elapsed.Ticks/10))"
+`
+
+func (l *imageVolumeLab) vhdxCase() {
+	setup := l.ps(45*time.Minute, fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB))
+	l.report("windows", "vhdx-differencing", "setup", imageVolumeResult{}, setup)
+	probe := l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `fsutil fsinfo sectorinfo C:\ivvhd\child | Select-String 'Granularity|Alignment'; Get-Volume -FilePath C:\ivvhd\child\data | Format-List FileSystemLabel,FileSystemType,AllocationUnitSize`)
+	l.t.Logf("VHDX child volume: %s %s", probe.Stdout, probe.Stderr)
+	for _, op := range []struct{ name, arg string }{{"first-write-4k-at-1g-of-2g", "write 1073741824"}, {"second-write-4k", "write 4096"}, {"append-4k-to-2g", "append"}} {
+		var m map[string]string
+		r := l.windowsMeasured(func() map[string]string {
+			m = l.ps(10*time.Minute, "& {"+imageVolumeVHDXOps+"} "+op.arg)
+			return m
+		})
+		l.report("windows", "vhdx-differencing", op.name, r, map[string]string{"IV_CHILD_VHDX_BYTES": m["IV_CHILD_VHDX_BYTES"]})
+	}
+	teardown := l.windowsMeasured(func() map[string]string { return l.ps(5*time.Minute, imageVolumeVHDXTeardown) })
+	l.report("windows", "vhdx-differencing", "teardown", teardown, teardown.Values)
+	l.must(l.windows, 5*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; Set-ItemProperty C:\ivvhd\base.vhdx -Name IsReadOnly -Value $false; Remove-Item -Recurse -Force C:\ivvhd`)
 }
 
 func (l *imageVolumeLab) qualify() {
 	l.kubeletGate("linux")
 	l.kubeletGate("windows")
-	l.linuxCase()
-	l.windowsCase()
+	if l.cases["linux"] {
+		l.linuxCase()
+	}
+	if l.cases["windows"] {
+		l.windowsCase()
+	}
 	l.t.Log("IMAGE_VOLUME_WRITABLE_COMPLETE")
 }

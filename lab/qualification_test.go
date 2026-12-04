@@ -150,6 +150,10 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 	if err != nil {
 		t.Fatalf("qualification matrix: %v", err)
 	}
+	backend, err := readLinuxStateBackend(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	externalRuntime, err := readWindowsRuntime(context.Background(), os.Getenv)
 	if err != nil {
 		t.Fatalf("Windows runtime inputs: %v", err)
@@ -220,7 +224,7 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 		budget += 40 * time.Minute
 	}
 	if imageVolumes {
-		budget += 40 * time.Minute
+		budget += 90 * time.Minute
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
@@ -353,7 +357,7 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 	}()
 	wait(linux, 3*time.Minute, "test", "-b", "/dev/disk/by-label/LCQUAL")
 	wait(linux, time.Minute, "test", "-b", "/dev/disk/by-id/virtio-lc-k0s-state")
-	t.Log(string(run(linux, "sh", "-ec", controllerDiskScript, "controller-disk", "/var/lib/k0s", "/etc/fstab")))
+	t.Log(string(run(linux, "sh", "-ec", controllerDiskScript, "controller-disk", "/var/lib/k0s", "/etc/fstab", backend.FS)))
 	if err := persistControllerNetwork(ctx, c, lab.ID(), wan); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +365,7 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 	// QEMU supplies a UTC RTC. A Windows image using Pacific local hardware
 	// time otherwise starts seven hours ahead and corrupts token/cache timing.
 	run(windows, psArgs(fmt.Sprintf(`Set-TimeZone -Id UTC; Set-Date -Date ([DateTime]::Parse('%s').ToLocalTime()) | Out-Null; $v=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'; if($v.CurrentBuild -ne '20348' -or $v.UBR -lt 5622){throw 'unexpected Windows kernel'}; New-NetFirewallRule -Name LabQualificationKubelet -DisplayName LabQualificationKubelet -Direction Inbound -Action Allow -Protocol TCP -LocalPort 10250 -RemoteAddress 192.0.2.10 | Out-Null`, time.Now().UTC().Format(time.RFC3339)))...)
-	run(linux, "sh", "-ec", controllerDiskMountedScript+`
+	run(linux, "sh", "-ec", controllerDiskMounted(backend.FS)+`
 iface=$(ls /sys/class/net | grep -v '^lo$')
 test "$(printf '%s\n' "$iface" | wc -l)" = 1
 ip link set "$iface" up
@@ -377,7 +381,7 @@ mount -o ro /dev/disk/by-label/LCQUAL /mnt/qualification
 	if err := verifyQualificationDigest(tuple.Linux.DistributionBinary, string(run(linux, "sha256sum", "/mnt/qualification/k0s"))); err != nil {
 		t.Fatal(err)
 	}
-	run(linux, "sh", "-ec", controllerDiskMountedScript+`
+	run(linux, "sh", "-ec", controllerDiskMounted(backend.FS)+`
 install -m 0755 /mnt/qualification/k0s /usr/local/bin/k0s
 cp /mnt/qualification/linux-*.tar /var/lib/k0s/images/
 `)
@@ -521,7 +525,13 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 	if err := k0s.WriteConfig(ctx, linux.Commands(), "/etc/k0s/k0s.yaml", config); err != nil {
 		t.Fatal(err)
 	}
-	run(linux, "sh", "-ec", controllerDiskMountedScript)
+	run(linux, "sh", "-ec", controllerDiskMounted(backend.FS))
+	if dropIn := backend.containerdDropIn(); dropIn != nil {
+		run(linux, "mkdir", "-p", "/etc/k0s/containerd.d")
+		if err := linux.Put(ctx, "/etc/k0s/containerd.d/snapshotter.toml", 0644, dropIn); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := k0s.Install(ctx, linux.Commands(), "controller", "--enable-worker", "--no-taints", "--config=/etc/k0s/k0s.yaml", "--disable-components=metrics-server,konnectivity-server,autopilot", "--kubelet-extra-args=--node-ip=192.0.2.10 --hostname-override=linux"); err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +722,11 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 	}
 	health("baseline", wan)
 	if imageVolumes {
-		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command}).qualify()
+		cases, err := readImageVolumeCases(os.Getenv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command, backend: backend, cases: cases}).qualify()
 		return
 	}
 	if serviceEgress {

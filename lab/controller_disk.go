@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	labv1 "github.com/appmana/labcontainers/api/v1"
 )
@@ -13,14 +14,20 @@ var controllerDiskScript string
 
 // Read-only gate before writing image payloads or installing k0s. It never
 // attempts recovery or formatting when the intended mount is missing.
-const controllerDiskMountedScript = `
+var controllerDiskMountedScript = controllerDiskMounted("ext4")
+
+func controllerDiskMounted(fs string) string {
+	return strings.ReplaceAll(controllerDiskMountedTemplate, "@FS@", fs)
+}
+
+const controllerDiskMountedTemplate = `
 set -eu
 device=/dev/disk/by-id/virtio-lc-k0s-state
 state=/var/lib/k0s
 uuid=$(blkid -s UUID -o value "$device")
 test -n "$uuid"
 test "$(findmnt -rn -M "$state" -o UUID)" = "$uuid"
-test "$(findmnt -rn -M "$state" -o FSTYPE)" = ext4
+test "$(findmnt -rn -M "$state" -o FSTYPE)" = @FS@
 test "$(findmnt -rn -M "$state" -o MAJ:MIN)" = "$(lsblk -dnr -o MAJ:MIN "$device")"
 `
 

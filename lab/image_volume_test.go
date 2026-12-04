@@ -110,7 +110,7 @@ func TestImageVolumeWorkloads(t *testing.T) {
 		os, image, volume, scratch, pristine string
 	}{
 		{"linux", upgradeLinuxImage, imageVolumeLinuxImage, "/scratch", "/pristine"},
-		{"windows", networkProbeWindowsImage, networkProbeWindowsImage, `C:\scratch`, `C:\pristine`},
+		{"windows", networkProbeWindowsImage, imageVolumeWindowsImage, `C:\scratch`, `C:\pristine`},
 	} {
 		t.Run(tc.os, func(t *testing.T) {
 			d := imageVolumeDeployment(tc.os, tc.image, tc.volume)
@@ -245,34 +245,125 @@ func TestImageVolumeLinuxImageScriptWritesAnOCIArchive(t *testing.T) {
 		t.Fatalf("%s: %v", out, err)
 	}
 	listing := string(out)
-	for _, want := range []string{" 1048576 ", "data/large.bin", "data/meta.bin", "data/hello.txt", "0/0"} {
+	for _, want := range []string{" 1048576 ", "data/large.bin", "data/append.bin", "data/hello.txt", "0/0"} {
 		if !strings.Contains(listing, want) {
 			t.Fatalf("layer lacks %q:\n%s", want, listing)
 		}
 	}
 }
 
-func TestCopyUpTimingMustBeMeasured(t *testing.T) {
-	if err := requireCopyUpTiming(map[string]string{"IV_COPYUP_WRITE_US": "812345", "IV_REWRITE_US": "12"}); err != nil {
-		t.Fatal(err)
+func TestTimingsMustBeMeasured(t *testing.T) {
+	if v, err := requireMicroseconds(map[string]string{"IV_US": "812345"}, "IV_US"); err != nil || v != 812345 {
+		t.Fatal(v, err)
 	}
-	for _, m := range []map[string]string{
-		{"IV_COPYUP_WRITE_US": "0", "IV_REWRITE_US": "0"},
-		{"IV_COPYUP_WRITE_US": "", "IV_REWRITE_US": "1"},
-		{"IV_COPYUP_WRITE_US": "1.5", "IV_REWRITE_US": "1"},
-	} {
-		if err := requireCopyUpTiming(m); err == nil {
-			t.Fatalf("accepted %v", m)
+	for _, value := range []string{"0", "", "1.5", "-3"} {
+		if _, err := requireMicroseconds(map[string]string{"IV_US": value}, "IV_US"); err == nil {
+			t.Fatalf("accepted %q", value)
 		}
 	}
 }
 
-func TestImageVolumeLinuxWriterClock(t *testing.T) {
+func TestImageVolumeLinuxOpsClock(t *testing.T) {
 	out, err := exec.Command("bash", "-c", `t=${EPOCHREALTIME/./}; case $t in ''|*[!0-9]*) exit 1;; esac; echo $t`).Output()
 	if err != nil || len(strings.TrimSpace(string(out))) < 16 {
 		t.Fatalf("%q %v", out, err)
 	}
-	if !strings.Contains(imageVolumeLinuxWriter, "EPOCHREALTIME") {
-		t.Fatal("writer must use a microsecond clock")
+	for _, script := range []string{imageVolumeLinuxOps, imageVolumeLinuxSample, imageVolumeLinuxSync, imageVolumeLinuxSpace, imageVolumeTraceStart, imageVolumeTraceStop} {
+		if out, err := exec.Command("bash", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v\n%s", out, err, script)
+		}
+	}
+}
+
+func TestImageVolumeLinuxSpaceScript(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data", "large.bin"), make([]byte, 8192), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("bash", "-c", imageVolumeLinuxSpace, "iv", dir, "ext4").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	m, err := parseImageVolumeMeasurements(string(out))
+	if err != nil || len(m) != 1 || m["IV_DU_BYTES"] == "" {
+		t.Fatalf("%v %v", m, err)
+	}
+}
+
+func TestLinuxStateBackend(t *testing.T) {
+	env := func(fs, snapshotter string) func(string) string {
+		return func(k string) string {
+			switch k {
+			case "LABCONTAINERS_K0S_STATE_FS":
+				return fs
+			case "LABCONTAINERS_K0S_SNAPSHOTTER":
+				return snapshotter
+			}
+			return ""
+		}
+	}
+	for _, tc := range []struct {
+		fs, snapshotter, want string
+		dropIn            bool
+	}{
+		{"", "", "ext4/overlayfs", false},
+		{"xfs", "", "xfs/overlayfs", false},
+		{"btrfs", "overlayfs", "btrfs/overlayfs", false},
+		{"btrfs", "btrfs", "btrfs/btrfs", true},
+	} {
+		b, err := readLinuxStateBackend(env(tc.fs, tc.snapshotter))
+		if err != nil || b.String() != tc.want || (b.containerdDropIn() != nil) != tc.dropIn {
+			t.Fatalf("%+v: %v %v", tc, b, err)
+		}
+	}
+	b, _ := readLinuxStateBackend(env("btrfs", "btrfs"))
+	if want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'btrfs'\n"; string(b.containerdDropIn()) != want {
+		t.Fatalf("%q", b.containerdDropIn())
+	}
+	for _, bad := range [][2]string{{"zfs", ""}, {"ext4", "btrfs"}, {"xfs", "btrfs"}, {"btrfs", "native"}} {
+		if _, err := readLinuxStateBackend(env(bad[0], bad[1])); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+}
+
+func TestImageVolumeCases(t *testing.T) {
+	get := func(v string) func(string) string { return func(string) string { return v } }
+	if c, err := readImageVolumeCases(get("linux,windows")); err != nil || !c["linux"] || !c["windows"] {
+		t.Fatal(c, err)
+	}
+	if c, err := readImageVolumeCases(get("linux")); err != nil || !c["linux"] || c["windows"] {
+		t.Fatal(c, err)
+	}
+	for _, bad := range []string{"", "mac", "linux,"} {
+		if _, err := readImageVolumeCases(get(bad)); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+func TestImageVolumeWindowsScriptsParse(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	scripts := map[string]string{
+		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
+		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`, networkProbeWindowsImage),
+		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-ops": imageVolumeVHDXOps, "vhdx-teardown": imageVolumeVHDXTeardown,
+	}
+	for name, script := range scripts {
+		path := filepath.Join(t.TempDir(), name+".ps1")
+		if err := os.WriteFile(path, []byte(script), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command",
+			`$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile('`+path+`',[ref]$null,[ref]$e); $e | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }`).CombinedOutput()
+		if err != nil || len(strings.TrimSpace(string(out))) != 0 {
+			t.Fatalf("%s: %s %v", name, out, err)
+		}
 	}
 }

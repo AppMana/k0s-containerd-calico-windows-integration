@@ -117,7 +117,7 @@ findmnt() {
  if [ "$4" = / ]; then echo /dev/sda1; return; fi
  case "$5" in
  UUID) [ "$CASE" != wrongmount ] || { echo wrong; return; }; echo 12345678-1234-1234-1234-123456789abc;;
- FSTYPE) [ "$CASE" != wrongtype ] || { echo xfs; return; }; echo ext4;;
+ FSTYPE) [ "$CASE" != wrongtype ] || { echo vfat; return; }; echo "${MOCKFS:-ext4}";;
  MAJ:MIN)
   [ "$CASE" != wrongdevice ] || { echo 254:32; return; }
   # util-linux findmnt table output pads MAJ:MIN even with --noheadings.
@@ -127,7 +127,8 @@ findmnt() {
  esac
 }
 mke2fs() { printf 'format\n' >> "$TRACE"; [ "$CASE" != formaterror ]; }
-mount() { printf 'mount\n' >> "$TRACE"; [ "$CASE" != mounterror ]; }
+mkfs() { printf 'format %s\n' "$*" >> "$TRACE"; }
+mount() { if [ "$2" = ext4 ]; then printf 'mount\n'; else printf 'mount %s\n' "$2"; fi >> "$TRACE"; [ "$CASE" != mounterror ]; }
 sync() { printf 'sync\n' >> "$TRACE"; }
 `
 
@@ -229,5 +230,51 @@ func TestControllerDiskShellSyntax(t *testing.T) {
 	cmd.Stdin = strings.NewReader(controllerDiskScript)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", out, err)
+	}
+}
+
+func TestControllerDiskFilesystems(t *testing.T) {
+	for _, tc := range []struct{ fs, format string }{
+		{"xfs", "format -t xfs -m reflink=1 /dev/disk/by-id/virtio-lc-k0s-state\n"},
+		{"btrfs", "format -t btrfs /dev/disk/by-id/virtio-lc-k0s-state\n"},
+		{"zfs", ""},
+	} {
+		t.Run(tc.fs, func(t *testing.T) {
+			dir := t.TempDir()
+			state, fstab, trace := filepath.Join(dir, "state"), filepath.Join(dir, "fstab"), filepath.Join(dir, "trace")
+			if err := os.WriteFile(fstab, []byte("# original\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", "-ec", diskCommandMocks+controllerDiskScript, "test", state, fstab, tc.fs)
+			cmd.Env = append(os.Environ(), "CASE=good", "TRACE="+trace, "MOCKFS="+tc.fs)
+			out, err := cmd.CombinedOutput()
+			events, _ := os.ReadFile(trace)
+			got, _ := os.ReadFile(fstab)
+			if tc.format == "" {
+				if err == nil || len(events) != 0 || string(got) != "# original\n" {
+					t.Fatalf("accepted %s: %s %q %q", tc.fs, out, events, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", out, err)
+			}
+			if string(events) != tc.format+"mount "+tc.fs+"\nsync\n" {
+				t.Fatalf("events %q", events)
+			}
+			if want := "# original\n\nUUID=12345678-1234-1234-1234-123456789abc " + state + " " + tc.fs + " defaults 0 2\n"; string(got) != want {
+				t.Fatalf("fstab %q", got)
+			}
+			gate := exec.Command("sh", "-ec", diskCommandMocks+controllerDiskMounted(tc.fs))
+			gate.Env = append(os.Environ(), "CASE=good", "TRACE="+trace, "MOCKFS="+tc.fs)
+			if out, err := gate.CombinedOutput(); err != nil {
+				t.Fatalf("mount gate: %s %v", out, err)
+			}
+			gate = exec.Command("sh", "-ec", diskCommandMocks+controllerDiskMounted("ext4"))
+			gate.Env = append(os.Environ(), "CASE=good", "TRACE="+trace, "MOCKFS="+tc.fs)
+			if out, err := gate.CombinedOutput(); err == nil {
+				t.Fatalf("ext4 gate accepted %s: %s", tc.fs, out)
+			}
+		})
 	}
 }

@@ -4,7 +4,9 @@ set -eu
 device=/dev/disk/by-id/virtio-lc-k0s-state
 state=$1
 fstab=$2
+fs=${3:-ext4}
 fail() { echo "controller disk: $*" >&2; exit 1; }
+case "$fs" in ext4|xfs|btrfs) ;; *) fail "unsupported filesystem $fs";; esac
 test -b "$device" || fail 'declared block device missing'
 test ! -e "$state" && test ! -L "$state" || fail 'existing controller state path'
 test -f "$fstab" && test ! -L "$fstab" || fail 'fstab must be a regular non-symlink file'
@@ -37,18 +39,22 @@ else
 fi
 # Reject a stale/conflicting entry before formatting, including comments safely.
 awk -v state="$state" '$0 !~ /^[[:space:]]*#/ && $2 == state {found=1} END {exit found ? 1 : 0}' "$fstab" || fail 'existing fstab target'
-mke2fs -t ext4 "$device"
+case "$fs" in
+ ext4) mke2fs -t ext4 "$device";;
+ xfs) mkfs -t xfs -m reflink=1 "$device";;
+ btrfs) mkfs -t btrfs "$device";;
+esac
 uuid=$(blkid -s UUID -o value "$device")
 case "$uuid" in ''|*[!a-fA-F0-9-]*) fail 'invalid filesystem UUID';; esac
 test "${#uuid}" = 36 || fail 'invalid UUID length'
 mkdir "$state"
-mount -t ext4 -o defaults "UUID=$uuid" "$state"
+mount -t "$fs" -o defaults "UUID=$uuid" "$state"
 actual_uuid=$(findmnt -rn -M "$state" -o UUID)
 actual_type=$(findmnt -rn -M "$state" -o FSTYPE)
 actual_device=$(findmnt -rn -M "$state" -o MAJ:MIN)
-test "$actual_uuid" = "$uuid" && test "$actual_type" = ext4 && test "$actual_device" = "$major" || fail 'mounted filesystem identity mismatch'
+test "$actual_uuid" = "$uuid" && test "$actual_type" = "$fs" && test "$actual_device" = "$major" || fail 'mounted filesystem identity mismatch'
 # Preserve existing fstab bytes/metadata. No nofail: boot must not silently put
 # controller state back on the root image when this disk is absent.
-printf '\nUUID=%s %s ext4 defaults 0 2\n' "$uuid" "$state" >> "$fstab"
+printf '\nUUID=%s %s %s defaults 0 2\n' "$uuid" "$state" "$fs" >> "$fstab"
 sync
-printf 'CONTROLLER_STATE_DISK UUID=%s DEVICE=%s MOUNT=%s\n' "$uuid" "$major" "$state"
+printf 'CONTROLLER_STATE_DISK UUID=%s DEVICE=%s MOUNT=%s FS=%s\n' "$uuid" "$major" "$state" "$fs"
