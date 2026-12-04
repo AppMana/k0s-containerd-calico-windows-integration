@@ -51,7 +51,9 @@ mkdir "$state"
 mount -t "$fs" -o defaults "UUID=$uuid" "$state"
 actual_uuid=$(findmnt -rn -M "$state" -o UUID)
 actual_type=$(findmnt -rn -M "$state" -o FSTYPE)
-actual_device=$(findmnt -rn -M "$state" -o MAJ:MIN)
+# btrfs mounts report an anonymous device number; compare the block device
+# behind the mount source instead.
+actual_device=$(lsblk -dnr -o MAJ:MIN "$(findmnt -rn -M "$state" -o SOURCE)")
 test "$actual_uuid" = "$uuid" && test "$actual_type" = "$fs" && test "$actual_device" = "$major" || fail 'mounted filesystem identity mismatch'
 # Preserve existing fstab bytes/metadata. No nofail: boot must not silently put
 # controller state back on the root image when this disk is absent.

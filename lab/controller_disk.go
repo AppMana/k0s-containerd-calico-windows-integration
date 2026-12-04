@@ -28,7 +28,7 @@ uuid=$(blkid -s UUID -o value "$device")
 test -n "$uuid"
 test "$(findmnt -rn -M "$state" -o UUID)" = "$uuid"
 test "$(findmnt -rn -M "$state" -o FSTYPE)" = @FS@
-test "$(findmnt -rn -M "$state" -o MAJ:MIN)" = "$(lsblk -dnr -o MAJ:MIN "$device")"
+test "$(lsblk -dnr -o MAJ:MIN "$(findmnt -rn -M "$state" -o SOURCE)")" = "$(lsblk -dnr -o MAJ:MIN "$device")"
 `
 
 func freshQualificationNodes(withToR bool) map[string]*labv1.NodeExtension {
