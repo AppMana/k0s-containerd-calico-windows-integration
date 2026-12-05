@@ -276,11 +276,11 @@ echo 0 > tracing_on
 echo > trace
 echo nop > current_tracer
 echo > set_ftrace_filter
-for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data; do
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data ovl_copy_up_file ovl_copy_up_data; do
   echo "$f" >> set_ftrace_filter 2>/dev/null || true
 done
 echo "IV_TRACED=$(tr '\n' ' ' < set_ftrace_filter)"
-for f in do_clone_file_range btrfs_remap_file_range xfs_file_remap_range; do
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range btrfs_remap_file_range xfs_file_remap_range; do
   echo "r:iv_ret_$f $f ret=\$retval" >> kprobe_events 2>/dev/null && echo 1 > "events/kprobes/iv_ret_$f/enable" || true
 done
 echo function > current_tracer
@@ -291,10 +291,10 @@ const imageVolumeTraceStop = `
 set -eu
 cd /sys/kernel/tracing
 echo 0 > tracing_on
-for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data; do
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range do_splice_direct xfs_file_remap_range btrfs_remap_file_range ovl_copy_up_flags ovl_copy_up_with_data ovl_copy_up_file ovl_copy_up_data; do
   echo "IV_CALLS_$(echo "$f" | tr a-z A-Z)=$(grep -E '^ +(dd|cat)-[0-9]+ ' trace | grep -c " $f <-" || true)"
 done
-for f in do_clone_file_range btrfs_remap_file_range xfs_file_remap_range; do
+for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range btrfs_remap_file_range xfs_file_remap_range; do
   test -d "events/kprobes/iv_ret_$f" || continue
   echo "IV_RET_$(echo "$f" | tr a-z A-Z)=$(grep -E '^ +(dd|cat)-[0-9]+ ' trace | grep " iv_ret_$f:" | sed -n 's/.* ret=\([^ ]*\).*/\1/p' | sort | uniq -c | awk '{printf "%s%sx%s", NR>1?",":"", $1, $2}')"
   echo 0 > "events/kprobes/iv_ret_$f/enable"
