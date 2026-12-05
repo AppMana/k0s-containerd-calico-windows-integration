@@ -743,7 +743,12 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		if err != nil {
 			t.Fatal(err)
 		}
-		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command, windowsSnap: windowsSnap, backend: backend, cases: cases}).qualify()
+		try := func(node *client.Node, timeout time.Duration, args ...string) (*labv1.ExecResponse, error) {
+			ectx, done := context.WithTimeout(ctx, timeout+5*time.Second)
+			defer done()
+			return c.RPC().Exec(ectx, &labv1.ExecRequest{Node: node.Ref(), Argv: args, TimeoutMillis: timeout.Milliseconds()})
+		}
+		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, try: try, windowsCtr: runtimeImages.Command, windowsSnap: windowsSnap, backend: backend, cases: cases}).qualify()
 		return
 	}
 	if serviceEgress {

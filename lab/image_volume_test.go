@@ -352,7 +352,7 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	}
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
-		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`, "cimfs"),
+		"image": imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "cimfs"),
 		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-attach": imageVolumeVHDXAttach,
 		"vhdx-detach": imageVolumeVHDXDetach, "vhdx-cleanup": imageVolumeVHDXCleanup,
 		"refs-setup": fmt.Sprintf(imageVolumeRefsSetup, imageVolumeLargeMiB), "refs-attach": imageVolumeRefsAttach,

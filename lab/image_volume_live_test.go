@@ -384,9 +384,8 @@ $w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSyste
 // files stop at 4 GiB. The parts are joined on C:, checked against the
 // archive digest from the media, and imported by ctr under the name its
 // index.json annotates.
-func imageVolumeWindowsImageScript(ctr string, snapshotter windowsSnapshotter) string {
+func imageVolumeWindowsImageScript(ctr []string, snapshotter windowsSnapshotter) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
-$ctr='%s'
 $v=Get-Volume -FileSystemLabel LCQUAL; $media="$($v.DriveLetter):\"
 $want=(Get-Content -Raw ($media+'image-volume-windows.tar.sha256')).Trim().Split(' ')[0]
 $parts=@(Get-ChildItem -LiteralPath $media -Filter 'image-volume-windows.tar.part-*' | Sort-Object Name)
@@ -399,11 +398,11 @@ if($got -ne $want){throw "image volume archive digest $got, want $want"}
 "IV_ARCHIVE_SHA256=$got"
 "IV_ARCHIVE_PARTS=$($parts.Count)"
 "IV_FREE_BYTES_BEFORE=$((Get-PSDrive C).Free)"
-& $ctr --namespace k8s.io images import --local --snapshotter %s $archive
+%s --namespace k8s.io images import --local --snapshotter %s $archive
 if($LASTEXITCODE -ne 0){throw 'image import'}
 Remove-Item -Force $archive
 "IV_FREE_BYTES_AFTER=$((Get-PSDrive C).Free)"
-`, ctr, snapshotter)
+`, psInvocation(ctr), snapshotter)
 }
 
 type imageVolumeLab struct {
@@ -411,6 +410,7 @@ type imageVolumeLab struct {
 	ctx            context.Context
 	linux, windows *client.Node
 	exec           func(*client.Node, time.Duration, ...string) *labv1.ExecResponse
+	try            func(*client.Node, time.Duration, ...string) (*labv1.ExecResponse, error)
 	windowsCtr     []string
 	windowsSnap    windowsSnapshotter
 	backend        linuxStateBackend
@@ -725,8 +725,7 @@ echo "IV_DATA_REMOVED_US=$(( (t2 - t0) / 1000 ))"
 
 func (l *imageVolumeLab) windowsCase() {
 	t := l.t
-	ctr := strings.Join(l.windowsCtr[:1], "")
-	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr, l.windowsSnap))
+	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(l.windowsCtr, l.windowsSnap))
 	l.report("windows", "ntfs/"+string(l.windowsSnap), "image-build", imageVolumeResult{}, built)
 	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: string(l.windowsSnap)}
 	if err := images.RequireReady(l.ctx, l.windows.Commands(), []string{imageVolumeWindowsImage}); err != nil {
@@ -799,6 +798,9 @@ func (l *imageVolumeLab) windowsCase() {
 
 	l.vhdxCase()
 	l.refsCase()
+	if l.windowsSnap == "cimfs" {
+		l.hostProcessCase()
+	}
 }
 
 // The node-level prototypes below present their per-pod scratch at C:\scratch
