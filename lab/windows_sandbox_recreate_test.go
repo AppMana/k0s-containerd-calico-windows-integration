@@ -28,10 +28,23 @@ func recreateWindowsSandbox(
 	}
 	oldContainer := get(".status.containerStatuses[0].containerID")
 	oldIP := get(".status.podIP")
-	sandboxes := strings.Fields(string(run(windows, k0s, "ctr", "containers", "ls", "--quiet",
-		`labels."io.kubernetes.pod.name"==hc-windows,labels."io.cri-containerd.kind"==sandbox`)))
+	// containerd keeps exited sandboxes until kubelet removes them; only the
+	// one whose task is running belongs to the current pod.
+	running := map[string]bool{}
+	for _, line := range strings.Split(string(run(windows, k0s, "ctr", "tasks", "ls")), "\n") {
+		if f := strings.Fields(line); len(f) >= 3 && f[2] == "RUNNING" {
+			running[f[0]] = true
+		}
+	}
+	var sandboxes []string
+	for _, id := range strings.Fields(string(run(windows, k0s, "ctr", "containers", "ls", "--quiet",
+		`labels."io.kubernetes.pod.name"==hc-windows,labels."io.cri-containerd.kind"==sandbox`))) {
+		if running[id] {
+			sandboxes = append(sandboxes, id)
+		}
+	}
 	if len(sandboxes) != 1 {
-		t.Fatalf("expected one hc-windows sandbox, found %q", sandboxes)
+		t.Fatalf("expected one running hc-windows sandbox, found %q", sandboxes)
 	}
 	t.Logf("killing hc-windows sandbox %s (pod IP %s)", sandboxes[0], oldIP)
 	run(windows, k0s, "ctr", "tasks", "kill", "--signal", "SIGKILL", sandboxes[0])

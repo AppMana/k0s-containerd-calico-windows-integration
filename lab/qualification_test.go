@@ -720,6 +720,8 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		t.Log(string(run(linux, "bash", "/tmp/"+gate)))
 		if gate == "windows-acl-churn.sh" {
 			recreateWindowsSandbox(t, windows, linux, exec, run, linuxIP, linuxServiceIP)
+			verifyHostEndpointRefusal(t, ctx, windows, linux, exec, run, linuxIP)
+			verifyRebootWithPodsLeavesNoStaleEndpoints(t, ctx, windows, linux, run)
 		}
 		return
 	}

@@ -57,6 +57,16 @@ spec:
   - action: Allow
 YAML
 vip=$(kubectl get svc "$svc" -o jsonpath='{.spec.clusterIP}')
+# Windows kube-proxy programs a new Service asynchronously; the baseline starts
+# only once both targets accept a connection.
+for target in "$backend" "$vip"; do
+  kubectl exec hc-windows -- powershell.exe -NoProfile -NonInteractive -Command "
+    \$deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (\$true) {
+      try { \$c = New-Object Net.Sockets.TcpClient; \$c.Connect('$target', 9000); \$c.Close(); break }
+      catch { if ([DateTime]::UtcNow -gt \$deadline) { throw } ; Start-Sleep -Milliseconds 500 }
+    }"
+done
 
 # One persistent connection per target, one round trip per second, 3 s read
 # deadline. A failure line carries the UTC time and the socket error.
