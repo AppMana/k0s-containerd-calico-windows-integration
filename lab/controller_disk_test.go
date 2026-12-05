@@ -125,7 +125,7 @@ findmnt() {
 }
 mke2fs() { printf 'format\n' >> "$TRACE"; [ "$CASE" != formaterror ]; }
 mkfs() { printf 'format %s\n' "$*" >> "$TRACE"; }
-mount() { if [ "$2" = ext4 ]; then printf 'mount\n'; else printf 'mount %s\n' "$2"; fi >> "$TRACE"; [ "$CASE" != mounterror ]; }
+mount() { if [ "$2" = ext4 ] && [ "$4" = defaults ]; then printf 'mount\n'; else printf 'mount %s %s\n' "$2" "$4"; fi >> "$TRACE"; [ "$CASE" != mounterror ]; }
 sync() { printf 'sync\n' >> "$TRACE"; }
 `
 
@@ -231,10 +231,10 @@ func TestControllerDiskShellSyntax(t *testing.T) {
 }
 
 func TestControllerDiskFilesystems(t *testing.T) {
-	for _, tc := range []struct{ fs, format string }{
-		{"xfs", "format -t xfs -m reflink=1 /dev/disk/by-id/virtio-lc-k0s-state\n"},
-		{"btrfs", "format -t btrfs /dev/disk/by-id/virtio-lc-k0s-state\n"},
-		{"zfs", ""},
+	for _, tc := range []struct{ fs, format, options string }{
+		{"xfs", "format -t xfs -m reflink=1 /dev/disk/by-id/virtio-lc-k0s-state\n", "defaults"},
+		{"btrfs", "format -t btrfs /dev/disk/by-id/virtio-lc-k0s-state\n", "noatime,compress=zstd:3,ssd,discard=async"},
+		{"zfs", "", ""},
 	} {
 		t.Run(tc.fs, func(t *testing.T) {
 			dir := t.TempDir()
@@ -256,10 +256,10 @@ func TestControllerDiskFilesystems(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", out, err)
 			}
-			if string(events) != tc.format+"mount "+tc.fs+"\nsync\n" {
+			if string(events) != tc.format+"mount "+tc.fs+" "+tc.options+"\nsync\n" {
 				t.Fatalf("events %q", events)
 			}
-			if want := "# original\n\nUUID=12345678-1234-1234-1234-123456789abc " + state + " " + tc.fs + " defaults 0 2\n"; string(got) != want {
+			if want := "# original\n\nUUID=12345678-1234-1234-1234-123456789abc " + state + " " + tc.fs + " " + tc.options + " 0 2\n"; string(got) != want {
 				t.Fatalf("fstab %q", got)
 			}
 			gate := exec.Command("sh", "-ec", diskCommandMocks+controllerDiskMounted(tc.fs))

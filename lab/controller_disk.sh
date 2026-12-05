@@ -39,16 +39,18 @@ else
 fi
 # Reject a stale/conflicting entry before formatting, including comments safely.
 awk -v state="$state" '$0 !~ /^[[:space:]]*#/ && $2 == state {found=1} END {exit found ? 1 : 0}' "$fstab" || fail 'existing fstab target'
+# btrfs nodes mount their root, which holds containerd, with these options.
+options=defaults
 case "$fs" in
  ext4) mke2fs -t ext4 "$device";;
  xfs) mkfs -t xfs -m reflink=1 "$device";;
- btrfs) mkfs -t btrfs "$device";;
+ btrfs) mkfs -t btrfs "$device"; options=noatime,compress=zstd:3,ssd,discard=async;;
 esac
 uuid=$(blkid -s UUID -o value "$device")
 case "$uuid" in ''|*[!a-fA-F0-9-]*) fail 'invalid filesystem UUID';; esac
 test "${#uuid}" = 36 || fail 'invalid UUID length'
 mkdir "$state"
-mount -t "$fs" -o defaults "UUID=$uuid" "$state"
+mount -t "$fs" -o "$options" "UUID=$uuid" "$state"
 actual_uuid=$(findmnt -rn -M "$state" -o UUID)
 actual_type=$(findmnt -rn -M "$state" -o FSTYPE)
 # btrfs mounts report an anonymous device number; compare the block device
@@ -57,6 +59,6 @@ actual_device=$(lsblk -dnr -o MAJ:MIN "$(findmnt -rn -M "$state" -o SOURCE)")
 test "$actual_uuid" = "$uuid" && test "$actual_type" = "$fs" && test "$actual_device" = "$major" || fail 'mounted filesystem identity mismatch'
 # Preserve existing fstab bytes/metadata. No nofail: boot must not silently put
 # controller state back on the root image when this disk is absent.
-printf '\nUUID=%s %s %s defaults 0 2\n' "$uuid" "$state" "$fs" >> "$fstab"
+printf '\nUUID=%s %s %s %s 0 2\n' "$uuid" "$state" "$fs" "$options" >> "$fstab"
 sync
 printf 'CONTROLLER_STATE_DISK UUID=%s DEVICE=%s MOUNT=%s FS=%s\n' "$uuid" "$major" "$state" "$fs"
