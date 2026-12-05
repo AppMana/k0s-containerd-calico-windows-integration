@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
 
 // linuxStateBackend is the filesystem of the Linux controller's k0s state disk
 // and the snapshotter its containerd unpacks images and image volumes with.
@@ -43,3 +47,34 @@ func (b linuxStateBackend) containerdDropIn() []byte {
 	}
 	return []byte(fmt.Sprintf("version = 3\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '%s'\n", b.Snapshotter))
 }
+
+// windowsSnapshotter is the Windows node's containerd snapshotter for CRI
+// images, image volumes and unpacking: windows (wcifs over plain layer
+// directories) or cimfs (CimFS layers with a UnionFS scratch VHD).
+type windowsSnapshotter string
+
+func readWindowsSnapshotter(getenv func(string) string) (windowsSnapshotter, error) {
+	switch s := getenv("LABCONTAINERS_WINDOWS_SNAPSHOTTER"); s {
+	case "", "windows":
+		return "windows", nil
+	case "cimfs":
+		return "cimfs", nil
+	default:
+		return "", fmt.Errorf("unsupported Windows snapshotter %q", s)
+	}
+}
+
+// runtimeConfig selects the snapshotter the way the containerd playbook does
+// for containerd_snapshotter: unpack and differ, and the CRI image snapshotter.
+func (s windowsSnapshotter) runtimeConfig(config []byte) []byte {
+	if s == "windows" {
+		return config
+	}
+	out := strings.ReplaceAll(string(config), "snapshotter = 'windows'", "snapshotter = '"+string(s)+"'")
+	out = strings.ReplaceAll(out, "differ = 'windows'", "differ = '"+string(s)+"'")
+	return []byte(out + "\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '" + string(s) + "'\n")
+}
+
+// windowsSnapshotSource is the snapshot directory in `ctr snapshots mounts`
+// output for either Windows snapshotter.
+var windowsSnapshotSource = regexp.MustCompile(`-t (?:windows-layer|CimFS) (\S+)`)

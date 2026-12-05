@@ -365,8 +365,9 @@ switch ($op) {
 // Node side on Windows: cumulative bytes written to all physical disks and
 // bytes used on C:, after flushing every volume including container scratch.
 const imageVolumeWindowsSample = `$ErrorActionPreference='Stop'
-$d=Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"
-"IV_WRITTEN=$($d.DiskWriteBytesPersec)"
+$d=@(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object { $_.Name -ne '_Total' -and ($_.Name -split ' ') -contains 'C:' })
+if($d.Count -ne 1){throw "expected one physical disk holding C:, found $($d.Count)"}
+"IV_WRITTEN=$($d[0].DiskWriteBytesPersec)"
 "IV_USED=$((Get-PSDrive C).Used)"
 `
 
@@ -382,7 +383,7 @@ $w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSyste
 // files stop at 4 GiB. The parts are joined on C:, checked against the
 // archive digest from the media, and imported by ctr under the name its
 // index.json annotates.
-func imageVolumeWindowsImageScript(ctr string) string {
+func imageVolumeWindowsImageScript(ctr string, snapshotter windowsSnapshotter) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
 $ctr='%s'
 $v=Get-Volume -FileSystemLabel LCQUAL; $media="$($v.DriveLetter):\"
@@ -397,11 +398,11 @@ if($got -ne $want){throw "image volume archive digest $got, want $want"}
 "IV_ARCHIVE_SHA256=$got"
 "IV_ARCHIVE_PARTS=$($parts.Count)"
 "IV_FREE_BYTES_BEFORE=$((Get-PSDrive C).Free)"
-& $ctr --namespace k8s.io images import --local --snapshotter windows $archive
+& $ctr --namespace k8s.io images import --local --snapshotter %s $archive
 if($LASTEXITCODE -ne 0){throw 'image import'}
 Remove-Item -Force $archive
 "IV_FREE_BYTES_AFTER=$((Get-PSDrive C).Free)"
-`, ctr)
+`, ctr, snapshotter)
 }
 
 type imageVolumeLab struct {
@@ -410,6 +411,7 @@ type imageVolumeLab struct {
 	linux, windows *client.Node
 	exec           func(*client.Node, time.Duration, ...string) *labv1.ExecResponse
 	windowsCtr     []string
+	windowsSnap    windowsSnapshotter
 	backend        linuxStateBackend
 	cases          map[string]bool
 }
@@ -720,26 +722,24 @@ echo "IV_DATA_REMOVED_US=$(( (t2 - t0) / 1000 ))"
 	l.kubectl(2*time.Minute, "delete", "deployment", "iv-linux", "--wait=true")
 }
 
-var windowsLayerSource = regexp.MustCompile(`-t windows-layer (\S+)`)
-
 func (l *imageVolumeLab) windowsCase() {
 	t := l.t
 	ctr := strings.Join(l.windowsCtr[:1], "")
-	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr))
-	l.report("windows", "windows", "image-build", imageVolumeResult{}, built)
-	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: "windows"}
+	built := l.ps(45*time.Minute, imageVolumeWindowsImageScript(ctr, l.windowsSnap))
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "image-build", imageVolumeResult{}, built)
+	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: string(l.windowsSnap)}
 	if err := images.RequireReady(l.ctx, l.windows.Commands(), []string{imageVolumeWindowsImage}); err != nil {
 		t.Fatal(err)
 	}
 
 	idle := l.windowsMeasured(func() map[string]string { time.Sleep(10 * time.Second); return nil })
-	l.report("windows", "windows", "idle-10s", idle, nil)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "idle-10s", idle, nil)
 
 	l.apply(imageVolumeDeployment("windows", networkProbeWindowsImage, imageVolumeWindowsImage))
 	pod := l.readyPod("iv-windows", "")
-	key := l.one(l.snapshotKeys(l.windows, l.windowsCtr, "windows"), "Windows scratch snapshot")
-	mountsOut := l.must(l.windows, time.Minute, append(append([]string(nil), l.windowsCtr...), "snapshots", "--snapshotter", "windows", "mounts", `C:\iv`, key)...)
-	source := windowsLayerSource.FindStringSubmatch(mountsOut)
+	key := l.one(l.snapshotKeys(l.windows, l.windowsCtr, string(l.windowsSnap)), "Windows scratch snapshot")
+	mountsOut := l.must(l.windows, time.Minute, append(append([]string(nil), l.windowsCtr...), "snapshots", "--snapshotter", string(l.windowsSnap), "mounts", `C:\iv`, key)...)
+	source := windowsSnapshotSource.FindStringSubmatch(mountsOut)
 	if source == nil {
 		t.Fatalf("no windows-layer mount for %s: %s", key, mountsOut)
 	}
@@ -751,24 +751,24 @@ func (l *imageVolumeLab) windowsCase() {
 		`"IV_TOP_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch -Force | ForEach-Object Name) -join ';')"; "IV_TOP_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine -Force | ForEach-Object Name) -join ';')"; "IV_DATA_SCRATCH=$((Get-ChildItem -LiteralPath C:\scratch\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"; "IV_DATA_PRISTINE=$((Get-ChildItem -LiteralPath C:\pristine\data -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ':' + $_.Length }) -join ';')"`)
 	t.Logf("IMAGE_VOLUME_WINDOWS_VIEWS %s", views)
 	original := l.inPod(pod, "writer", 2*time.Minute, "original")
-	l.report("windows", "windows", "mounted", imageVolumeResult{}, space())
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "mounted", imageVolumeResult{}, space())
 
 	first := l.windowsMeasured(func() map[string]string {
 		return l.inPod(pod, "writer", 15*time.Minute, "write", "1073741824")
 	})
-	l.report("windows", "windows", "first-write-4k-at-1g-of-2g", first, nil)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "first-write-4k-at-1g-of-2g", first, nil)
 	rewrite := l.windowsMeasured(func() map[string]string {
 		return l.inPod(pod, "writer", 2*time.Minute, "write", "4096")
 	})
-	l.report("windows", "windows", "second-write-4k", rewrite, nil)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "second-write-4k", rewrite, nil)
 	appended := l.windowsMeasured(func() map[string]string {
 		return l.inPod(pod, "writer", 15*time.Minute, "append")
 	})
-	l.report("windows", "windows", "append-4k-to-2g", appended, nil)
-	l.report("windows", "windows", "volume-space", imageVolumeResult{}, space())
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "append-4k-to-2g", appended, nil)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "volume-space", imageVolumeResult{}, space())
 	appendBytes := strconv.FormatInt(atoi(t, original, "IV_APPEND_BYTES")+4096, 10)
 	semantics := l.windowsMeasured(func() map[string]string { return l.inPod(pod, "writer", 10*time.Minute, "semantics") })
-	l.report("windows", "windows", "unity-semantics-and-1000-file-churn", semantics, semantics.Values)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "unity-semantics-and-1000-file-churn", semantics, semantics.Values)
 	l.inPod(pod, "writer", 2*time.Minute, "writer", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.inPod(pod, "peer", 2*time.Minute, "peer", first.Block, appendBytes)
 
@@ -778,7 +778,7 @@ func (l *imageVolumeLab) windowsCase() {
 		deadline := w.Add(5 * time.Minute)
 		for {
 			gone := true
-			for _, k := range l.snapshotKeys(l.windows, l.windowsCtr, "windows") {
+			for _, k := range l.snapshotKeys(l.windows, l.windowsCtr, string(l.windowsSnap)) {
 				gone = gone && k != key
 			}
 			if gone && l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fmt.Sprintf(`if (Test-Path -LiteralPath '%s') { exit 1 }`, snapshotDir)).ExitCode == 0 {
@@ -791,7 +791,7 @@ func (l *imageVolumeLab) windowsCase() {
 		}
 		return map[string]string{"IV_RECLAIMED_WITHIN_US": strconv.FormatInt(time.Since(w).Microseconds(), 10)}
 	})
-	l.report("windows", "windows", "teardown", teardown, teardown.Values)
+	l.report("windows", "ntfs/"+string(l.windowsSnap), "teardown", teardown, teardown.Values)
 	fresh := l.readyPod("iv-windows", pod)
 	l.inPod(fresh, "writer", 2*time.Minute, "fresh", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.kubectl(3*time.Minute, "delete", "deployment", "iv-windows", "--wait=true")

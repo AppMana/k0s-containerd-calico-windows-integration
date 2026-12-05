@@ -154,9 +154,16 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 	if err != nil {
 		t.Fatal(err)
 	}
+	windowsSnap, err := readWindowsSnapshotter(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	externalRuntime, err := readWindowsRuntime(context.Background(), os.Getenv)
 	if err != nil {
 		t.Fatalf("Windows runtime inputs: %v", err)
+	}
+	if windowsSnap != "windows" && externalRuntime == nil {
+		t.Fatal("a Windows snapshotter other than windows needs the external runtime inputs")
 	}
 	if imageVolumes && externalRuntime == nil {
 		t.Fatal("image volume qualification requires the explicit Windows runtime under test")
@@ -568,7 +575,7 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 	// adapter. Node Ready alone does not order this against HNS initialization.
 	// This is the only route setup; every post-join check is observation-only.
 	t.Log(string(run(windows, psArgs(windowsServiceRoute)...)))
-	runtimeImages := runtimeimages.Images{Command: []string{`C:\LabQualification\k0s.exe`, "ctr"}, Snapshotter: "windows"}
+	runtimeImages := runtimeimages.Images{Command: []string{`C:\LabQualification\k0s.exe`, "ctr"}, Snapshotter: string(windowsSnap)}
 	if externalRuntime != nil {
 		// Invoke the reviewed deployment implementation, not an installer copied
 		// into this test. Fresh installation and configuration are explicit.
@@ -576,7 +583,7 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 		if err := windows.Put(ctx, `C:\LabQualification\runtime-transaction.ps1`, 0600, externalRuntime.transaction); err != nil {
 			t.Fatal(err)
 		}
-		if err := windows.Put(ctx, `C:\LabQualification\runtime.toml`, 0600, externalRuntime.config); err != nil {
+		if err := windows.Put(ctx, `C:\LabQualification\runtime.toml`, 0600, windowsSnap.runtimeConfig(externalRuntime.config)); err != nil {
 			t.Fatal(err)
 		}
 		script := fmt.Sprintf(`$media=(Get-Volume -FileSystemLabel LCQUAL).DriveLetter+':\';
@@ -726,7 +733,7 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		if err != nil {
 			t.Fatal(err)
 		}
-		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command, backend: backend, cases: cases}).qualify()
+		(&imageVolumeLab{t: t, ctx: ctx, linux: linux, windows: windows, exec: exec, windowsCtr: runtimeImages.Command, windowsSnap: windowsSnap, backend: backend, cases: cases}).qualify()
 		return
 	}
 	if serviceEgress {

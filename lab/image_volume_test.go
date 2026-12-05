@@ -352,7 +352,7 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	}
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
-		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`),
+		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`, "cimfs"),
 		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-ops": imageVolumeVHDXOps, "vhdx-teardown": imageVolumeVHDXTeardown,
 	}
 	for name, script := range scripts {
@@ -364,6 +364,38 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 			`$e=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile('`+path+`',[ref]$null,[ref]$e); $e | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }`).CombinedOutput()
 		if err != nil || len(strings.TrimSpace(string(out))) != 0 {
 			t.Fatalf("%s: %s %v", name, out, err)
+		}
+	}
+}
+
+func TestWindowsSnapshotterBackend(t *testing.T) {
+	env := func(v string) func(string) string {
+		return func(k string) string {
+			if k == "LABCONTAINERS_WINDOWS_SNAPSHOTTER" {
+				return v
+			}
+			return ""
+		}
+	}
+	config := []byte("version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'windows'\n  differ = 'windows'\n")
+	s, err := readWindowsSnapshotter(env(""))
+	if err != nil || s != "windows" || string(s.runtimeConfig(config)) != string(config) {
+		t.Fatalf("default: %q %v", s, err)
+	}
+	s, err = readWindowsSnapshotter(env("cimfs"))
+	if err != nil || s != "cimfs" {
+		t.Fatalf("cimfs: %q %v", s, err)
+	}
+	want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'cimfs'\n  differ = 'cimfs'\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'\n"
+	if got := string(s.runtimeConfig(config)); got != want {
+		t.Fatalf("config\n%s\nwant\n%s", got, want)
+	}
+	if _, err := readWindowsSnapshotter(env("blockcim")); err == nil {
+		t.Fatal("blockcim accepted")
+	}
+	for _, out := range []string{"mount -t windows-layer C:\\s\\1 -o rw", "mount -t CimFS C:\\s\\2 -o rw,layerCimPath=x"} {
+		if m := windowsSnapshotSource.FindStringSubmatch(out); m == nil || !strings.HasPrefix(m[1], `C:\s\`) {
+			t.Fatalf("no source in %q", out)
 		}
 	}
 }
