@@ -297,7 +297,7 @@ done
 for f in vfs_clone_file_range do_clone_file_range vfs_copy_file_range btrfs_remap_file_range xfs_file_remap_range; do
   test -d "events/kprobes/iv_ret_$f" || continue
   echo "IV_RETLINES_$(echo "$f" | tr a-z A-Z)=$(grep -c " iv_ret_$f:" trace || true):$(cat "events/kprobes/iv_ret_$f/enable"):$(grep -m1 " iv_ret_$f:" trace | tr -s ' ' | tr ' =' '__')"
-  echo "IV_RET_$(echo "$f" | tr a-z A-Z)=$(grep -E '^ +(dd|cat)-[0-9]+ ' trace | grep " iv_ret_$f:" | sed -n 's/.* ret=\([^ ]*\).*/\1/p' | sort | uniq -c | awk '{printf "%s%sx%s", NR>1?",":"", $1, $2}')"
+  echo "IV_RET_$(echo "$f" | tr a-z A-Z)=$(grep -E '^ +(dd|cat)-[0-9]+ ' trace | grep " iv_ret_$f:" | sed -n 's/.* ret=\([^ ]*\).*/\1/p' | sort | uniq -c | awk '{printf "%s%sx%s", (NR>1?",":""), $1, $2}')"
   echo 0 > "events/kprobes/iv_ret_$f/enable"
   echo "-:iv_ret_$f" >> kprobe_events
 done
