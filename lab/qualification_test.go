@@ -402,6 +402,24 @@ cp /mnt/qualification/linux-*.tar /var/lib/k0s/images/
 	if err := winprovision.EnsureFeatures(ctx, windows, winprovision.FeatureOptions{Names: []string{"Containers"}, AllowReboot: true}); err != nil {
 		t.Fatalf("Windows feature preparation: %v", err)
 	}
+	rebootWindows := func() error {
+		boot := strings.TrimSpace(string(run(windows, psArgs(`(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks`)...)))
+		if _, err := strconv.ParseInt(boot, 10, 64); err != nil {
+			return fmt.Errorf("invalid boot identity %q", boot)
+		}
+		run(windows, psArgs(`shutdown.exe /r /t 2; if($LASTEXITCODE -ne 0){throw 'guest reboot request failed'}`)...)
+		wait(windows, 5*time.Minute, psArgs(fmt.Sprintf(`$boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks; if($boot -eq %s){throw 'waiting for new guest boot'}; $boot`, boot))...)
+		return nil
+	}
+	if err := prepareRefsBootStart(func(script string) (string, error) {
+		result := exec(windows, 2*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+		if result.ExitCode != 0 {
+			return "", fmt.Errorf("ReFS boot start: %s %s", result.Stdout, result.Stderr)
+		}
+		return string(result.Stdout), nil
+	}, rebootWindows); err != nil {
+		t.Fatal(err)
+	}
 	if tuple.Linux.CNI == matrix.CNICalicoBGP {
 		const scriptPath = `C:\rras-prerequisites.ps1`
 		if err := windows.Put(ctx, scriptPath, 0600, rrasPrerequisites); err != nil {
@@ -417,15 +435,7 @@ cp /mnt/qualification/linux-*.tar /var/lib/k0s/images/
 				return "", fmt.Errorf("RRAS %s failed: %s %s", mode, result.Stdout, result.Stderr)
 			}
 			return string(result.Stdout), nil
-		}, func() error {
-			boot := strings.TrimSpace(string(run(windows, psArgs(`(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks`)...)))
-			if _, err := strconv.ParseInt(boot, 10, 64); err != nil {
-				return fmt.Errorf("invalid boot identity %q", boot)
-			}
-			run(windows, psArgs(`shutdown.exe /r /t 2; if($LASTEXITCODE -ne 0){throw 'RRAS guest reboot request failed'}`)...)
-			wait(windows, 5*time.Minute, psArgs(fmt.Sprintf(`$boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks; if($boot -eq %s){throw 'waiting for new guest boot'}; $boot`, boot))...)
-			return nil
-		})
+		}, rebootWindows)
 		if err != nil {
 			t.Fatal(err)
 		}
