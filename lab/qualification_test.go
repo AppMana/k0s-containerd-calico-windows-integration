@@ -15,7 +15,6 @@ import (
 
 	labv1 "github.com/appmana/labcontainers/api/v1"
 	"github.com/appmana/labcontainers/pkg/client"
-	runtimeimages "github.com/appmana/labcontainers/pkg/containerd"
 	clab "github.com/appmana/labcontainers/pkg/containerlab"
 	matrix "github.com/appmana/labcontainers/pkg/kubernetes"
 	k0s "github.com/appmana/labcontainers/pkg/kubernetes/k0s"
@@ -585,7 +584,7 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 	// adapter. Node Ready alone does not order this against HNS initialization.
 	// This is the only route setup; every post-join check is observation-only.
 	t.Log(string(run(windows, psArgs(windowsServiceRoute)...)))
-	runtimeImages := runtimeimages.Images{Command: []string{`C:\LabQualification\k0s.exe`, "ctr"}, Snapshotter: string(windowsSnap)}
+	runtimeImages := qualificationRuntimeImages(windowsSnap)
 	if externalRuntime != nil {
 		// Invoke the reviewed deployment implementation, not an installer copied
 		// into this test. Fresh installation and configuration are explicit.

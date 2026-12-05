@@ -31,6 +31,10 @@ func TestRetainedRuntimeBaseline(t *testing.T) {
 	if err != nil || input == nil {
 		t.Fatalf("runtime inputs: %v", err)
 	}
+	snapshotter, err := readWindowsSnapshotter(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
 	workload, args, err := readKubernetesWorkload(os.Getenv("LABCONTAINERS_KUBERNETES_WORKLOAD"), os.Getenv("LABCONTAINERS_KUBERNETES_WORKLOAD_SHA256"), os.Getenv("LABCONTAINERS_KUBERNETES_WORKLOAD_ARGS"), os.Getenv("LABCONTAINERS_KUBERNETES_WORKLOAD_SUCCESS"))
 	if err != nil {
 		t.Fatal(err)
@@ -82,8 +86,8 @@ func TestRetainedRuntimeBaseline(t *testing.T) {
 	// The transaction has already installed this verified stage. A resumed
 	// test may observe it but must not apply or change runtime configuration.
 	stage := fmt.Sprintf(`C:\Program Files\AppMana\containerd\releases\%s-%s`, input.Version, input.ArchiveSHA256[:16])
-	ps(fmt.Sprintf(`if((Get-FileHash C:\LabQualification\runtime.toml).Hash -ne '%s'){throw 'runtime config mismatch'}; if((Get-FileHash C:\LabQualification\runtime-transaction.ps1).Hash -ne '%s'){throw 'runtime transaction mismatch'}; if((Get-Service containerd).Status -ne 'Running'){throw 'runtime not running'}`, input.ConfigSHA256, input.TransactionSHA256))
-	images := runtimeimages.Images{Command: []string{stage + `\bin\ctr.exe`, "--namespace", "k8s.io"}, Snapshotter: "windows"}
+	ps(fmt.Sprintf(`if((Get-FileHash C:\LabQualification\runtime.toml).Hash -ne '%s'){throw 'runtime config mismatch'}; if((Get-FileHash C:\LabQualification\runtime-transaction.ps1).Hash -ne '%s'){throw 'runtime transaction mismatch'}; if((Get-Service containerd).Status -ne 'Running'){throw 'runtime not running'}`, snapshotter.configSHA256(input.config), input.TransactionSHA256))
+	images := retainedRuntimeImages(stage, snapshotter)
 	var archives []string
 	for _, name := range []string{"cni", "node", "pause", "proxy", "workload"} {
 		archives = append(archives, `C:\var\lib\k0s\images\windows-`+name+".tar")
@@ -153,4 +157,10 @@ func TestRetainedRuntimeBaseline(t *testing.T) {
 		}
 	}
 	t.Fatal("consumer did not complete baseline preparation")
+}
+
+// retainedRuntimeImages imports into the installed stage's runtime with the
+// run's Windows snapshotter.
+func retainedRuntimeImages(stage string, s windowsSnapshotter) runtimeimages.Images {
+	return s.images([]string{stage + `\bin\ctr.exe`, "--namespace", "k8s.io"}, false)
 }

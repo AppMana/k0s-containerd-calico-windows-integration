@@ -18,8 +18,8 @@ import (
 // A retained cluster already has an authenticated HostProcess control path.
 // Keep this an explicit preparation-only choice; it is not evidence that the
 // independent serial control channel survived a crash or restart.
-func retainedWindowsPrepareCommand(mode string) (string, []string, error) {
-	script := `$ErrorActionPreference='Stop'; & C:\LabQualification\k0s.exe ctr images import --local --snapshotter windows C:\var\lib\k0s\images\windows-workload.tar; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}`
+func retainedWindowsPrepareCommand(mode string, snapshotter windowsSnapshotter) (string, []string, error) {
+	script := fmt.Sprintf(`$ErrorActionPreference='Stop'; & C:\LabQualification\k0s.exe ctr images import --local --snapshotter %s C:\var\lib\k0s\images\windows-workload.tar; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}`, snapshotter)
 	if mode == "" || mode == "serial" {
 		return "windows", []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script}, nil
 	}
@@ -35,11 +35,11 @@ func retainedWindowsPrepareCommand(mode string) (string, []string, error) {
 }
 
 func TestRetainedWindowsPrepareCommand(t *testing.T) {
-	node, serial, err := retainedWindowsPrepareCommand("")
+	node, serial, err := retainedWindowsPrepareCommand("", "windows")
 	if err != nil || node != "windows" || serial[len(serial)-2] != "-Command" {
 		t.Fatalf("serial default: %s %v %v", node, serial, err)
 	}
-	node, kube, err := retainedWindowsPrepareCommand("kubernetes")
+	node, kube, err := retainedWindowsPrepareCommand("kubernetes", "windows")
 	if err != nil || node != "linux" || strings.Join(kube[:8], " ") != "k0s kubectl exec --namespace=kube-system daemonset/calico-node-windows --container=node -- powershell.exe" {
 		t.Fatalf("native host-process path: %s %v %v", node, kube, err)
 	}
@@ -54,7 +54,7 @@ func TestRetainedWindowsPrepareCommand(t *testing.T) {
 	if string(utf16.Decode(units)) != serial[len(serial)-1] {
 		t.Fatal("preparation content differs between control paths")
 	}
-	if _, _, err := retainedWindowsPrepareCommand("auto"); err == nil {
+	if _, _, err := retainedWindowsPrepareCommand("auto", "windows"); err == nil {
 		t.Fatal("implicit fallback accepted")
 	}
 }
@@ -94,7 +94,11 @@ func TestRetainedKubernetesConsumer(t *testing.T) {
 		return r
 	}
 	execute("linux", time.Minute, "k0s", "kubectl", "wait", "--for=condition=Ready", "node/linux", "node/windows", "--timeout=45s")
-	prepareNode, prepareArgs, err := retainedWindowsPrepareCommand(os.Getenv("LABCONTAINERS_RETAINED_WINDOWS_PREPARE_CONTROL"))
+	snapshotter, err := readWindowsSnapshotter(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareNode, prepareArgs, err := retainedWindowsPrepareCommand(os.Getenv("LABCONTAINERS_RETAINED_WINDOWS_PREPARE_CONTROL"), snapshotter)
 	if err != nil {
 		t.Fatal(err)
 	}

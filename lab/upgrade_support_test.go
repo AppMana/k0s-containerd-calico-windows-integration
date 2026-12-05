@@ -16,6 +16,7 @@ import (
 	labv1 "github.com/appmana/labcontainers/api/v1"
 	"github.com/appmana/labcontainers/pkg/artifact"
 	"github.com/appmana/labcontainers/pkg/components"
+	runtimeimages "github.com/appmana/labcontainers/pkg/containerd"
 	matrix "github.com/appmana/labcontainers/pkg/kubernetes"
 	k0s "github.com/appmana/labcontainers/pkg/kubernetes/k0s"
 	"github.com/appmana/labcontainers/pkg/kubernetes/k0sctl"
@@ -420,11 +421,27 @@ type upgradeInputs struct {
 	Media                             string
 	Controllers                       int
 	ApplyScript                       []byte
+	Snapshotter                       windowsSnapshotter
+}
+
+// windowsImages imports with the run's Windows snapshotter; a content-only
+// import does not unpack.
+func (in upgradeInputs) windowsImages(ctr string, noUnpack bool) runtimeimages.Images {
+	return in.Snapshotter.images([]string{ctr, "--namespace", "k8s.io"}, !noUnpack)
+}
+
+// windowsConfig is the stage's containerd configuration for the run's
+// Windows snapshotter.
+func (in upgradeInputs) windowsConfig(base []byte) []byte {
+	return in.Snapshotter.runtimeConfig(base)
 }
 
 func readUpgradeInputs(ctx context.Context, getenv func(string) string) (upgradeInputs, error) {
 	var in upgradeInputs
 	var err error
+	if in.Snapshotter, err = readWindowsSnapshotter(getenv); err != nil {
+		return in, err
+	}
 	if in.From, err = readUpgradeStack(ctx, getenv("LABCONTAINERS_UPGRADE_FROM"), getenv("LABCONTAINERS_UPGRADE_FROM_SHA256")); err != nil {
 		return in, fmt.Errorf("FROM component set: %w", err)
 	}

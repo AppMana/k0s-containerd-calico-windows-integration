@@ -17,7 +17,6 @@ import (
 	"github.com/appmana/labcontainers/pkg/checkpoint"
 	"github.com/appmana/labcontainers/pkg/client"
 	"github.com/appmana/labcontainers/pkg/components"
-	runtimeimages "github.com/appmana/labcontainers/pkg/containerd"
 	clab "github.com/appmana/labcontainers/pkg/containerlab"
 	"github.com/appmana/labcontainers/pkg/kubernetes/kube"
 	"github.com/appmana/labcontainers/pkg/network"
@@ -591,7 +590,7 @@ if((Get-FileHash -LiteralPath '`+archive+`' -Algorithm SHA256).Hash.ToLowerInvar
 		})
 	}
 	importWindows := func(ctr string, noUnpack bool, archives ...string) error {
-		images := runtimeimages.Images{Command: []string{ctr, "--namespace", "k8s.io"}, Snapshotter: "windows", LocalImport: !noUnpack}
+		images := in.windowsImages(ctr, noUnpack)
 		ctx, done := context.WithTimeout(ctx, 25*time.Minute)
 		defer done()
 		return images.Import(ctx, u.windows.Commands(), archives, noUnpack)
@@ -816,6 +815,7 @@ netsh interface portproxy add v6tov4 listenaddress=::1 listenport=7443 connectad
 		if err != nil {
 			return err
 		}
+		config = in.windowsConfig(config)
 		if _, err := u.ps(time.Minute, `if(Get-Service containerd -ErrorAction SilentlyContinue){throw 'unexpected existing runtime'}; New-Item -ItemType Directory -Force 'C:\Program Files\containerd' | Out-Null`); err != nil {
 			return err
 		}
@@ -843,7 +843,7 @@ netsh interface portproxy add v6tov4 listenaddress=::1 listenport=7443 connectad
 		if err := importWindows(ctr, false, root+`windows-workload.tar`); err != nil {
 			return err
 		}
-		ready := runtimeimages.Images{Command: []string{ctr, "--namespace", "k8s.io"}, Snapshotter: "windows"}
+		ready := in.windowsImages(ctr, true)
 		if err := ready.RequireReady(ctx, u.windows.Commands(), []string{winImage}); err != nil {
 			return err
 		}

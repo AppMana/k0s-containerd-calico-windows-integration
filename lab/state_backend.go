@@ -1,9 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
+
+	runtimeimages "github.com/appmana/labcontainers/pkg/containerd"
 )
 
 // linuxStateBackend is the filesystem of the Linux controller's k0s state disk
@@ -73,6 +77,24 @@ func (s windowsSnapshotter) runtimeConfig(config []byte) []byte {
 	out := strings.ReplaceAll(string(config), "snapshotter = 'windows'", "snapshotter = '"+string(s)+"'")
 	out = strings.ReplaceAll(out, "differ = 'windows'", "differ = '"+string(s)+"'")
 	return []byte(out + "\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '" + string(s) + "'\n")
+}
+
+// configSHA256 is the digest of the runtime configuration a node runs with
+// this snapshotter, given the stage's configuration.
+func (s windowsSnapshotter) configSHA256(config []byte) string {
+	sum := sha256.Sum256(s.runtimeConfig(config))
+	return hex.EncodeToString(sum[:])
+}
+
+// images imports into and checks images on this snapshotter.
+func (s windowsSnapshotter) images(command []string, localImport bool) runtimeimages.Images {
+	return runtimeimages.Images{Command: command, Snapshotter: string(s), LocalImport: localImport}
+}
+
+// qualificationRuntimeImages is the qualification's Windows image client, on
+// k0s's ctr until an external runtime replaces the command.
+func qualificationRuntimeImages(s windowsSnapshotter) runtimeimages.Images {
+	return s.images([]string{`C:\LabQualification\k0s.exe`, "ctr"}, false)
 }
 
 // windowsSnapshotSource is the snapshot directory in `ctr snapshots mounts`
