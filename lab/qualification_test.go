@@ -748,13 +748,14 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		gateCtx, gateDone := context.WithTimeout(ctx, 20*time.Minute)
 		if gate == aclChurnGate {
 			setProductionIPCooldown(t, linux, run)
+			enableWindowsFelixDebug(t, ctx, linux)
 		}
 		gateStart := time.Now().Add(-time.Second)
 		out, err := linux.Commands().Exec(gateCtx, "bash", "/tmp/"+gate)
 		gateDone()
 		t.Log(string(out))
 		if gate == aclChurnGate {
-			reportFelixRuleApplies(t, ctx, linux, out, gateStart)
+			reportFelixWrites(t, ctx, linux, out, gateStart)
 			verifyChurnIPAMLeftovers(t, ctx, linux, run)
 		}
 		if err != nil {

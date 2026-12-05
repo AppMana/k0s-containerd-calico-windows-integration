@@ -324,9 +324,44 @@ func setProductionIPCooldown(t *testing.T, linux *client.Node, run func(*client.
 		"-p", fmt.Sprintf(`{"spec":{"ipCooldownSeconds":%d}}`, productionIPCooldownSeconds))
 }
 
-// reportFelixRuleApplies counts the ACL writes Windows Felix issued per
-// workload in the churn gate's quiet and churn phases.
-func reportFelixRuleApplies(t *testing.T, ctx context.Context, linux *client.Node, gateOut []byte, since time.Time) {
+// enableWindowsFelixDebug turns the Windows node's Felix to debug level,
+// which logs every rule of every ACL write, and waits until it does.
+func enableWindowsFelixDebug(t *testing.T, ctx context.Context, linux *client.Node) {
+	t.Helper()
+	const config = `apiVersion: crd.projectcalico.org/v1
+kind: FelixConfiguration
+metadata:
+  name: node.windows
+spec:
+  logSeverityScreen: Debug
+`
+	since := time.Now().Add(-time.Second)
+	if out, err := linux.Commands().Pipe(ctx, strings.NewReader(config), "k0s", "kubectl", "apply", "-f", "-"); err != nil {
+		t.Fatalf("felix debug: %s: %v", out, err)
+	}
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		lctx, done := context.WithTimeout(ctx, time.Minute)
+		logs, err := linux.Commands().Exec(lctx, "k0s", "kubectl", "-n", "kube-system", "logs", "ds/calico-node-windows", "-c", "felix",
+			"--since-time="+since.UTC().Format(time.RFC3339))
+		ready, rerr := linux.Commands().Exec(lctx, "k0s", "kubectl", "-n", "kube-system", "get", "pods", "-l", "k8s-app=calico-node-windows",
+			"-o", `jsonpath={.items[0].status.containerStatuses[?(@.name=="felix")].ready}`)
+		done()
+		if err == nil && rerr == nil && strings.Contains(string(logs), "[DEBUG]") && strings.TrimSpace(string(ready)) == "true" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Windows Felix did not log at debug level within 3 minutes: %v %v", err, rerr)
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// reportFelixWrites classifies the ACL writes Windows Felix issued per
+// workload in the churn gate's quiet and churn phases: changes, reorders
+// (same rules, addresses in another order) and byte-identical repeats, with
+// the gaps between a workload's consecutive writes.
+func reportFelixWrites(t *testing.T, ctx context.Context, linux *client.Node, gateOut []byte, since time.Time) {
 	t.Helper()
 	lctx, done := context.WithTimeout(ctx, 2*time.Minute)
 	defer done()
@@ -336,22 +371,39 @@ func reportFelixRuleApplies(t *testing.T, ctx context.Context, linux *client.Nod
 		t.Errorf("felix logs: %v", err)
 		return
 	}
-	counts, err := countFelixRuleApplies(string(gateOut), string(logs))
+	classes, err := classifyFelixWrites(string(gateOut), string(logs))
 	if err != nil {
-		t.Errorf("count Felix ACL writes: %v", err)
+		t.Errorf("classify Felix ACL writes: %v", err)
 		return
 	}
 	for _, phase := range []string{"quiet", "churn"} {
-		workloads := make([]string, 0, len(counts[phase]))
-		for w := range counts[phase] {
+		workloads := make([]string, 0, len(classes[phase]))
+		for w := range classes[phase] {
 			workloads = append(workloads, w)
 		}
 		sort.Strings(workloads)
 		for _, w := range workloads {
-			t.Logf("FELIX_ACL_WRITES phase=%s workload=%s writes=%d", phase, w, counts[phase][w])
+			c := classes[phase][w]
+			within := map[time.Duration]int{}
+			for _, g := range c.Gaps {
+				for _, b := range []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second} {
+					if g <= b {
+						within[b]++
+					}
+				}
+			}
+			gaps := append([]time.Duration(nil), c.Gaps...)
+			sort.Slice(gaps, func(i, j int) bool { return gaps[i] < gaps[j] })
+			median := time.Duration(0)
+			if len(gaps) > 0 {
+				median = gaps[len(gaps)/2]
+			}
+			t.Logf("FELIX_ACL_WRITES phase=%s workload=%s writes=%d changes=%d reorders=%d repeats=%d gaps=%d gap_le_100ms=%d gap_le_500ms=%d gap_le_1s=%d gap_le_2s=%d gap_median=%s",
+				phase, w, c.Writes, c.Changes, c.Reorders, c.Repeats, len(c.Gaps), within[100*time.Millisecond], within[500*time.Millisecond], within[time.Second], within[2*time.Second], median)
+			t.Logf("FELIX_ACL_WRITE_GAPS phase=%s workload=%s %v", phase, w, c.Gaps)
 		}
 	}
-	if counts["churn"]["default/hc-windows"] == 0 {
+	if classes["churn"]["default/hc-windows"].Writes == 0 {
 		t.Errorf("no Felix ACL write to hc-windows was captured in the churn phase; the count is not evidence")
 	}
 }

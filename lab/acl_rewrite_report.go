@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -312,16 +313,38 @@ func ipamGCBound(cooldownSeconds int, leakGracePeriod string) (time.Duration, er
 	return time.Duration(cooldownSeconds)*time.Second + period, nil
 }
 
-// countFelixRuleApplies counts, per churn gate phase and workload, the HNS ACL
-// writes Windows Felix logs ("Applying endpoint rules", one per endpoint per
-// apply). Phases come from the gate's PHASE lines; Felix logs UTC on the lab's
-// Windows node.
-func countFelixRuleApplies(gate, felix string) (map[string]map[string]int, error) {
-	type phase struct {
-		name  string
-		start time.Time
+// writeClasses sorts one workload's Felix ACL writes by what changed since
+// that workload's previous write: a Change alters the rule set, a Reorder
+// repeats it with the addresses of some rule in another order (HNS sees an
+// identical policy), and a Repeat is byte-identical. Gaps are the times since
+// the workload's previous write.
+type writeClasses struct {
+	Writes, Changes, Reorders, Repeats int
+	Gaps                               []time.Duration
+}
+
+var ruleAddresses = regexp.MustCompile(`((?:Remote|Local)Addresses:)([^ }"]*)`)
+
+func canonicalRule(rule string) string {
+	return ruleAddresses.ReplaceAllStringFunc(rule, func(m string) string {
+		sub := ruleAddresses.FindStringSubmatch(m)
+		addrs := strings.Split(sub[2], ",")
+		sort.Strings(addrs)
+		return sub[1] + strings.Join(addrs, ",")
+	})
+}
+
+// classifyFelixWrites needs Felix at debug level: each "Applying endpoint
+// rules" line is followed by one "Complete set of rules to be applied" line
+// per rule of that write.
+func classifyFelixWrites(gate, felix string) (map[string]map[string]writeClasses, error) {
+	type write struct {
+		at                 time.Time
+		workload, endpoint string
+		rules              []string
 	}
-	var phases []phase
+	var phases []time.Time
+	var names []string
 	for _, line := range strings.Split(strings.ReplaceAll(gate, "\r", ""), "\n") {
 		f := strings.Fields(line)
 		if len(f) == 3 && f[0] == "PHASE" {
@@ -329,35 +352,90 @@ func countFelixRuleApplies(gate, felix string) (map[string]map[string]int, error
 			if err != nil {
 				return nil, fmt.Errorf("phase line %q: %w", line, err)
 			}
-			phases = append(phases, phase{f[1], at})
+			phases, names = append(phases, at), append(names, f[1])
 		}
 	}
-	if len(phases) != 3 || phases[0].name != "quiet" || phases[1].name != "churn" || phases[2].name != "end" {
-		return nil, fmt.Errorf("churn gate did not mark its quiet, churn and end phases: %v", phases)
+	if len(names) != 3 || names[0] != "quiet" || names[1] != "churn" || names[2] != "end" {
+		return nil, fmt.Errorf("churn gate did not mark its quiet, churn and end phases: %v", names)
 	}
-	out := map[string]map[string]int{}
+	field := func(line, key string) string {
+		_, rest, ok := strings.Cut(line, key)
+		if !ok {
+			return ""
+		}
+		v, _, _ := strings.Cut(rest, `"`)
+		return v
+	}
+	var writes []*write
+	open := map[string]*write{}
+	ruleLines := 0
 	for _, line := range strings.Split(strings.ReplaceAll(felix, "\r", ""), "\n") {
-		if !strings.Contains(line, " Applying endpoint rules ") || len(line) < 23 {
+		applying := strings.Contains(line, " Applying endpoint rules ")
+		ruleLine := strings.Contains(line, " Complete set of rules to be applied ")
+		if !applying && !ruleLine {
 			continue
 		}
-		at, err := time.Parse("2006-01-02 15:04:05.000", line[:23])
-		if err != nil {
-			return nil, fmt.Errorf("felix line %q: %w", line, err)
+		endpoint := field(line, `endpointId="`)
+		if applying {
+			at, err := time.Parse("2006-01-02 15:04:05.000", line[:min(23, len(line))])
+			if err != nil {
+				return nil, fmt.Errorf("felix line %q: %w", line, err)
+			}
+			w := &write{at: at, workload: field(line, `WorkloadId:"`), endpoint: endpoint}
+			writes = append(writes, w)
+			open[endpoint] = w
+			continue
 		}
-		_, rest, ok := strings.Cut(line, `WorkloadId:"`)
-		if !ok {
-			return nil, fmt.Errorf("felix line %q names no workload", line)
+		ruleLines++
+		w := open[endpoint]
+		if w == nil {
+			return nil, fmt.Errorf("rule line before its write: %q", line)
 		}
-		workload, _, _ := strings.Cut(rest, `"`)
+		_, rule, _ := strings.Cut(line, " rule=")
+		w.rules = append(w.rules, rule)
+	}
+	if len(writes) > 0 && ruleLines == 0 {
+		return nil, fmt.Errorf("felix logged %d writes but no rule lines; it must run at debug level", len(writes))
+	}
+	out := map[string]map[string]writeClasses{}
+	last := map[string]*write{}
+	for _, w := range writes {
+		prev := last[w.workload]
+		last[w.workload] = w
+		phase := ""
 		for i := 0; i < 2; i++ {
-			if at.Before(phases[i].start) || !at.Before(phases[i+1].start) {
-				continue
+			if !w.at.Before(phases[i]) && w.at.Before(phases[i+1]) {
+				phase = names[i]
 			}
-			if out[phases[i].name] == nil {
-				out[phases[i].name] = map[string]int{}
-			}
-			out[phases[i].name][workload]++
 		}
+		if phase == "" {
+			continue
+		}
+		if out[phase] == nil {
+			out[phase] = map[string]writeClasses{}
+		}
+		c := out[phase][w.workload]
+		c.Writes++
+		switch {
+		case prev == nil:
+			c.Changes++
+		case strings.Join(prev.rules, "\n") == strings.Join(w.rules, "\n"):
+			c.Repeats++
+		default:
+			same := len(prev.rules) == len(w.rules)
+			for i := 0; same && i < len(w.rules); i++ {
+				same = canonicalRule(prev.rules[i]) == canonicalRule(w.rules[i])
+			}
+			if same {
+				c.Reorders++
+			} else {
+				c.Changes++
+			}
+		}
+		if prev != nil {
+			c.Gaps = append(c.Gaps, w.at.Sub(prev.at))
+		}
+		out[phase][w.workload] = c
 	}
 	return out, nil
 }

@@ -134,35 +134,32 @@ func TestGCBoundFollowsKubeControllersSyncPeriod(t *testing.T) {
 	}
 }
 
-func TestFelixRuleAppliesAreCountedPerEndpointAndPhase(t *testing.T) {
-	gate := strings.Join([]string{
-		"PHASE quiet 2026-12-06T01:00:00.000Z",
-		"== quiet 10.244.148.2",
-		"PHASE churn 2026-12-06T01:03:00.000Z",
-		"PHASE end 2026-12-06T01:06:00.000Z",
-		"WINDOWS_ACL_CHURN_OK",
-	}, "\n")
+func TestFelixWritesAreClassifiedAsChangesReordersAndRepeats(t *testing.T) {
+	gate := "PHASE quiet 2026-12-06T01:00:00.000Z\nPHASE churn 2026-12-06T01:03:00.000Z\nPHASE end 2026-12-06T01:06:00.000Z\n"
+	w := `WorkloadId:"default/hc-windows", EndpointId:"eth0"}`
+	apply := func(at string) string {
+		return at + ` [INFO][1] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", ` + w
+	}
+	rule := func(at, addrs string) string {
+		return at + ` [DEBUG][1] felix/endpoint_mgr.go 652: Complete set of rules to be applied endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", ` + w +
+			` rule=&{Type:ACL Id: Protocol:6 Action:Allow Direction:Out RemoteAddresses:` + addrs + ` RemotePorts:9000 Priority:1000}`
+	}
 	felix := strings.Join([]string{
-		`2026-12-06 00:59:59.999 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/hc-windows", EndpointId:"eth0"}`,
-		`2026-12-06 01:01:00.000 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/hc-windows", EndpointId:"eth0"}`,
-		`2026-12-06 01:03:10.500 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/hc-windows", EndpointId:"eth0"}`,
-		`2026-12-06 01:04:00.000 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-b" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/other", EndpointId:"eth0"}`,
-		`2026-12-06 01:05:00.000 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/hc-windows", EndpointId:"eth0"}`,
-		`2026-12-06 01:05:30.000 [INFO][4321] felix/win_dataplane.go 300: Applying dataplane updates`,
-		`2026-12-06 01:06:00.001 [INFO][4321] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", WorkloadId:"default/hc-windows", EndpointId:"eth0"}`,
-	}, "\r\n")
-	got, err := countFelixRuleApplies(gate, felix)
+		apply("2026-12-06 01:03:01.000"), rule("2026-12-06 01:03:01.000", "10.0.0.1"), // first write: a change
+		apply("2026-12-06 01:03:05.000"), rule("2026-12-06 01:03:05.000", "10.0.0.1,10.0.0.2"), // change, 4 s later
+		apply("2026-12-06 01:03:05.080"), rule("2026-12-06 01:03:05.080", "10.0.0.2,10.0.0.1"), // same set reordered, 80 ms later
+		apply("2026-12-06 01:03:09.000"), rule("2026-12-06 01:03:09.000", "10.0.0.2,10.0.0.1"), // byte-identical repeat
+	}, "\n")
+	got, err := classifyFelixWrites(gate, felix)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]map[string]int{
-		"quiet": {"default/hc-windows": 1},
-		"churn": {"default/hc-windows": 2, "default/other": 1},
+	want := map[string]writeClasses{"default/hc-windows": {Writes: 4, Changes: 2, Reorders: 1, Repeats: 1,
+		Gaps: []time.Duration{4 * time.Second, 80 * time.Millisecond, 3920 * time.Millisecond}}}
+	if !reflect.DeepEqual(got["churn"], want) {
+		t.Fatalf("got %+v, want %+v", got["churn"], want)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	if _, err := countFelixRuleApplies("WINDOWS_ACL_CHURN_OK\n", felix); err == nil {
-		t.Fatal("a gate without its phase markers cannot be counted")
+	if _, err := classifyFelixWrites(gate, apply("2026-12-06 01:03:01.000")); err == nil {
+		t.Fatal("a write without its debug rule lines cannot be classified")
 	}
 }
