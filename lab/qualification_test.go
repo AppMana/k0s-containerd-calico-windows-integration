@@ -717,7 +717,15 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		if err := linux.Put(ctx, "/tmp/"+gate, 0755, data); err != nil {
 			t.Fatal(err)
 		}
-		t.Log(string(run(linux, "bash", "/tmp/"+gate)))
+		// A gate runs timed phases (the ACL churn gate holds probes for two
+		// 180 s phases), so it gets its own deadline, not run's per-command one.
+		gateCtx, gateDone := context.WithTimeout(ctx, 20*time.Minute)
+		out, err := linux.Commands().Exec(gateCtx, "bash", "/tmp/"+gate)
+		gateDone()
+		t.Log(string(out))
+		if err != nil {
+			t.Fatalf("gate %s: %v", gate, err)
+		}
 		if gate == "windows-acl-churn.sh" {
 			recreateWindowsSandbox(t, windows, linux, exec, run, linuxIP, linuxServiceIP)
 			verifyHostEndpointRefusal(t, ctx, windows, linux, exec, run, linuxIP)
