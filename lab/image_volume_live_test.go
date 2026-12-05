@@ -568,8 +568,8 @@ func atoi(t *testing.T, m map[string]string, key string) int64 {
 // flush that follows it on the node, and the bytes the node's disk took.
 type imageVolumeResult struct {
 	QuiesceUS, ContainerUS, SyncUS, WrittenBytes, UsedDelta int64
-	Block                                        string
-	Values                                       map[string]string
+	Block                                                   string
+	Values                                                  map[string]string
 }
 
 func (l *imageVolumeLab) report(osName, backend, op string, r imageVolumeResult, extra map[string]string) {
