@@ -54,7 +54,7 @@ func TestLiveWindowsACLChurn(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_WINDOWS_ACL_CHURN") != "1" {
 		t.Skip("set LABCONTAINERS_WINDOWS_ACL_CHURN=1 with the mixed-OS qualification inputs")
 	}
-	qualifyK0sWindowsNetworkMode(t, true, false, "windows-acl-churn.sh")
+	qualifyK0sWindowsNetworkMode(t, true, false, aclChurnGate)
 }
 
 // TestLiveWindowsHostEndpoint qualifies the Windows endpoint lifecycle apart
@@ -232,6 +232,9 @@ func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline bool, gate 
 	}
 	if crashVerify == "1" {
 		budget += 40 * time.Minute
+	}
+	if gate == aclRewriteGate {
+		budget += aclRewriteBudget
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
@@ -725,6 +728,12 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		verifyRebootWithPodsLeavesNoStaleEndpoints(t, ctx, windows, linux, run)
 		return
 	}
+	if gate == aclRewriteGate {
+		gateCtx, gateDone := context.WithTimeout(ctx, aclRewriteBudget)
+		defer gateDone()
+		compareACLRewrites(t, gateCtx, windows, linux, run)
+		return
+	}
 	if gate != "" {
 		installServiceEgressCandidate(t, ctx, windows, linux)
 		data, err := os.ReadFile(gate)
@@ -740,6 +749,9 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		out, err := linux.Commands().Exec(gateCtx, "bash", "/tmp/"+gate)
 		gateDone()
 		t.Log(string(out))
+		if gate == aclChurnGate {
+			verifyChurnIPAMLeftovers(t, ctx, linux, run)
+		}
 		if err != nil {
 			t.Fatalf("gate %s: %v", gate, err)
 		}
