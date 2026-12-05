@@ -57,6 +57,17 @@ func TestLiveWindowsACLChurn(t *testing.T) {
 	qualifyK0sWindowsNetworkMode(t, true, false, "windows-acl-churn.sh")
 }
 
+// TestLiveWindowsHostEndpoint qualifies the Windows endpoint lifecycle apart
+// from the ACL churn measurement: a recreated sandbox gets Felix's ACLs, a
+// host endpoint replacement under running pods is refused and surfaced, and a
+// reboot with pods leaves no endpoint on a vanished namespace.
+func TestLiveWindowsHostEndpoint(t *testing.T) {
+	if os.Getenv("LABCONTAINERS_WINDOWS_HOST_ENDPOINT") != "1" {
+		t.Skip("set LABCONTAINERS_WINDOWS_HOST_ENDPOINT=1 with the mixed-OS qualification inputs and the candidate's dataplane lab binary")
+	}
+	qualifyK0sWindowsNetworkMode(t, true, false, hostEndpointGate)
+}
+
 func qualificationTopology(linux, windows *types.NodeDefinition, wanImage string) *core.Config {
 	config := &core.Config{Topology: &types.Topology{
 		Nodes: map[string]*types.NodeDefinition{"linux": linux, "windows": windows},
@@ -708,6 +719,12 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		}
 	}
 	health("baseline", wan)
+	if gate == hostEndpointGate {
+		recreateWindowsSandbox(t, windows, linux, exec, run, linuxIP, linuxServiceIP)
+		verifyHostEndpointRefusal(t, ctx, windows, linux, exec, run, linuxIP)
+		verifyRebootWithPodsLeavesNoStaleEndpoints(t, ctx, windows, linux, run)
+		return
+	}
 	if gate != "" {
 		installServiceEgressCandidate(t, ctx, windows, linux)
 		data, err := os.ReadFile(gate)
@@ -725,11 +742,6 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		t.Log(string(out))
 		if err != nil {
 			t.Fatalf("gate %s: %v", gate, err)
-		}
-		if gate == "windows-acl-churn.sh" {
-			recreateWindowsSandbox(t, windows, linux, exec, run, linuxIP, linuxServiceIP)
-			verifyHostEndpointRefusal(t, ctx, windows, linux, exec, run, linuxIP)
-			verifyRebootWithPodsLeavesNoStaleEndpoints(t, ctx, windows, linux, run)
 		}
 		return
 	}

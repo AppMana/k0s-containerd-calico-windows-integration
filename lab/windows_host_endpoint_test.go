@@ -15,6 +15,9 @@ import (
 
 const hostEndpointLabBinary = `C:\LabQualification\dataplane-windows-lab.test.exe`
 
+// hostEndpointGate selects the endpoint lifecycle checks instead of a gate script.
+const hostEndpointGate = "host-endpoint"
+
 // installHostEndpointLabBinary stages the candidate's own Windows dataplane lab
 // test binary, built from the same Calico revision as the candidate images.
 func installHostEndpointLabBinary(t *testing.T, ctx context.Context, windows *client.Node, run func(*client.Node, ...string) []byte) {
