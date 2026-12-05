@@ -402,7 +402,7 @@ func TestWindowsSnapshotterBackend(t *testing.T) {
 	if err != nil || s != "cimfs" {
 		t.Fatalf("cimfs: %q %v", s, err)
 	}
-	want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'cimfs'\n  differ = 'cimfs'\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'\n"
+	want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'cimfs'\n  differ = 'cimfs'\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'\n\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']\n"
 	if got := string(s.runtimeConfig(config)); got != want {
 		t.Fatalf("config\n%s\nwant\n%s", got, want)
 	}

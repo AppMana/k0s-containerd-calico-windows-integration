@@ -69,15 +69,22 @@ func readWindowsSnapshotter(getenv func(string) string) (windowsSnapshotter, err
 }
 
 // runtimeConfig selects the snapshotter the way the containerd playbook does
-// for containerd_snapshotter: unpack and differ, and the CRI image snapshotter.
+// for containerd_snapshotter: unpack and differ, the CRI image snapshotter,
+// and cimfs among the diff service's differs, which CRI unpacks with.
 func (s windowsSnapshotter) runtimeConfig(config []byte) []byte {
 	if s == "windows" {
 		return config
 	}
 	out := strings.ReplaceAll(string(config), "snapshotter = 'windows'", "snapshotter = '"+string(s)+"'")
 	out = strings.ReplaceAll(out, "differ = 'windows'", "differ = '"+string(s)+"'")
-	return []byte(out + "\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '" + string(s) + "'\n")
+	out += "\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '" + string(s) + "'\n"
+	if diffServiceDefault.MatchString(out) {
+		return []byte(diffServiceDefault.ReplaceAllString(out, "${1}['windows', 'windows-lcow', 'cimfs']"))
+	}
+	return []byte(out + "\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']\n")
 }
+
+var diffServiceDefault = regexp.MustCompile(`(\[plugins\.'io\.containerd\.service\.v1\.diff-service'\]\s+default = )\['windows', 'windows-lcow'\]`)
 
 // configSHA256 is the digest of the runtime configuration a node runs with
 // this snapshotter, given the stage's configuration.

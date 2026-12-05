@@ -35,6 +35,9 @@ func TestWindowsSnapshotterReachesEverySite(t *testing.T) {
 		if s == "cimfs" && !strings.Contains(config, "[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'") {
 			t.Errorf("cimfs: upgrade CRI image snapshotter\n%s", config)
 		}
+		if s == "cimfs" && !strings.Contains(config, "[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']") {
+			t.Errorf("cimfs: the CRI unpack differs do not include cimfs\n%s", config)
+		}
 		if got := retainedRuntimeImages(`C:\stage`, s); got.Snapshotter != want {
 			t.Errorf("%s: retained baseline images use %q", s, got.Snapshotter)
 		}
@@ -77,4 +80,12 @@ func decodeEncodedCommand(t *testing.T, encoded string) string {
 		units[i] = binary.LittleEndian.Uint16(data[i*2:])
 	}
 	return string(utf16.Decode(units))
+}
+
+func TestCimfsConfigExtendsAnExistingDiffServiceList(t *testing.T) {
+	base := "version = 3\n\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow']\n"
+	got := string(windowsSnapshotter("cimfs").runtimeConfig([]byte(base)))
+	if strings.Count(got, "diff-service") != 1 || !strings.Contains(got, "default = ['windows', 'windows-lcow', 'cimfs']") {
+		t.Fatalf("%s", got)
+	}
 }
