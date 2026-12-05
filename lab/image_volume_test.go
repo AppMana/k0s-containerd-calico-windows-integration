@@ -332,15 +332,39 @@ func TestLinuxStateBackend(t *testing.T) {
 
 func TestImageVolumeCases(t *testing.T) {
 	get := func(v string) func(string) string { return func(string) string { return v } }
-	if c, err := readImageVolumeCases(get("linux,windows")); err != nil || !c["linux"] || !c["windows"] {
-		t.Fatal(c, err)
+	all := []string{"linux", "windows-image-volume", "vhdx", "refs", "hostprocess", "reconfigure"}
+	want := func(c map[string]bool, on ...string) {
+		t.Helper()
+		set := map[string]bool{}
+		for _, o := range on {
+			set[o] = true
+		}
+		for _, k := range all {
+			if c[k] != set[k] {
+				t.Fatalf("%s=%v in %v, want %v", k, c[k], c, on)
+			}
+		}
 	}
-	if c, err := readImageVolumeCases(get("linux")); err != nil || !c["linux"] || c["windows"] {
-		t.Fatal(c, err)
+	c, err := readImageVolumeCases(get("linux,windows"), "windows")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, bad := range []string{"", "mac", "linux,"} {
-		if _, err := readImageVolumeCases(get(bad)); err == nil {
-			t.Fatalf("accepted %q", bad)
+	want(c, "linux", "windows-image-volume", "vhdx", "refs")
+	if c, err = readImageVolumeCases(get("windows"), "cimfs"); err != nil {
+		t.Fatal(err)
+	}
+	want(c, "windows-image-volume", "vhdx", "refs", "hostprocess", "reconfigure")
+	if c, err = readImageVolumeCases(get("hostprocess,reconfigure,vhdx,refs"), "cimfs"); err != nil {
+		t.Fatal(err)
+	}
+	want(c, "vhdx", "refs", "hostprocess", "reconfigure")
+	if c, err = readImageVolumeCases(get("linux"), "windows"); err != nil {
+		t.Fatal(err)
+	}
+	want(c, "linux")
+	for _, bad := range []string{"", "mac", "linux,", "hostprocess", "reconfigure"} {
+		if _, err := readImageVolumeCases(get(bad), "windows"); err == nil {
+			t.Fatalf("accepted %q on the windows snapshotter", bad)
 		}
 	}
 }

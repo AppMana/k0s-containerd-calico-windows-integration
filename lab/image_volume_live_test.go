@@ -29,20 +29,39 @@ func TestLiveImageVolumeWritable(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_IMAGE_VOLUME_WRITABLE") != "1" {
 		t.Skip("set LABCONTAINERS_IMAGE_VOLUME_WRITABLE=1 with the mixed-OS qualification inputs and a k0s candidate")
 	}
-	if _, err := readImageVolumeCases(os.Getenv); err != nil {
+	snap, err := readWindowsSnapshotter(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readImageVolumeCases(os.Getenv, snap); err != nil {
 		t.Fatal(err)
 	}
 	qualifyK0sWindowsNetworkModeWith(t, false, false, false, true)
 }
 
-func readImageVolumeCases(getenv func(string) string) (map[string]bool, error) {
+// readImageVolumeCases selects the qualification's cases. windows stands for
+// every Windows case the snapshotter supports; hostprocess and reconfigure
+// need cimfs.
+func readImageVolumeCases(getenv func(string) string, snapshotter windowsSnapshotter) (map[string]bool, error) {
 	cases := map[string]bool{}
 	for _, c := range strings.Split(getenv("LABCONTAINERS_IMAGE_VOLUME_CASES"), ",") {
 		switch c {
-		case "linux", "windows":
+		case "linux", "windows-image-volume", "vhdx", "refs":
 			cases[c] = true
+		case "hostprocess", "reconfigure":
+			if snapshotter != "cimfs" {
+				return nil, fmt.Errorf("the %s case needs LABCONTAINERS_WINDOWS_SNAPSHOTTER=cimfs", c)
+			}
+			cases[c] = true
+		case "windows":
+			for _, w := range []string{"windows-image-volume", "vhdx", "refs"} {
+				cases[w] = true
+			}
+			if snapshotter == "cimfs" {
+				cases["hostprocess"], cases["reconfigure"] = true, true
+			}
 		default:
-			return nil, fmt.Errorf("LABCONTAINERS_IMAGE_VOLUME_CASES must list linux and/or windows, not %q", c)
+			return nil, fmt.Errorf("LABCONTAINERS_IMAGE_VOLUME_CASES lists linux, windows, windows-image-volume, vhdx, refs, hostprocess and/or reconfigure, not %q", c)
 		}
 	}
 	return cases, nil
@@ -548,7 +567,7 @@ func atoi(t *testing.T, m map[string]string, key string) int64 {
 // result is one measured operation: its duration inside the container, the
 // flush that follows it on the node, and the bytes the node's disk took.
 type imageVolumeResult struct {
-	ContainerUS, SyncUS, WrittenBytes, UsedDelta int64
+	QuiesceUS, ContainerUS, SyncUS, WrittenBytes, UsedDelta int64
 	Block                                        string
 	Values                                       map[string]string
 }
@@ -563,8 +582,8 @@ func (l *imageVolumeLab) report(osName, backend, op string, r imageVolumeResult,
 	for _, k := range keys {
 		fmt.Fprintf(&b, " %s=%s", strings.ToLower(strings.TrimPrefix(k, "IV_")), extra[k])
 	}
-	l.t.Logf("IMAGE_VOLUME_RESULT os=%s backend=%s op=%s container_us=%d sync_us=%d device_written_bytes=%d used_delta_bytes=%d%s",
-		osName, backend, op, r.ContainerUS, r.SyncUS, r.WrittenBytes, r.UsedDelta, b.String())
+	l.t.Logf("IMAGE_VOLUME_RESULT os=%s backend=%s op=%s quiesce_us=%d container_us=%d sync_us=%d device_written_bytes=%d used_delta_bytes=%d%s",
+		osName, backend, op, r.QuiesceUS, r.ContainerUS, r.SyncUS, r.WrittenBytes, r.UsedDelta, b.String())
 }
 
 func sortStrings(s []string) {
@@ -575,13 +594,23 @@ func sortStrings(s []string) {
 	}
 }
 
+// quiesced runs the gate and fails the case if the node never goes quiet.
+func (l *imageVolumeLab) quiesced(m map[string]string) int64 {
+	l.t.Helper()
+	if m["IV_QUIESCE_OK"] != "1" {
+		l.t.Fatalf("node disk did not write under %d B/s for %s within %s: %v", imageVolumeQuiesce.ThresholdBytesPerSecond, imageVolumeQuiesce.Hold, imageVolumeQuiesce.Bound, m)
+	}
+	return atoi(l.t, m, "IV_QUIESCE_US")
+}
+
 func (l *imageVolumeLab) linuxMeasured(op func() map[string]string) imageVolumeResult {
 	t := l.t
+	quiesce := l.quiesced(l.sh(imageVolumeQuiesce.Bound+time.Minute, imageVolumeQuiesce.linuxScript(imageVolumeLinuxWrittenCounter)))
 	before := l.sh(time.Minute, imageVolumeLinuxSample)
 	m := op()
 	sync := l.sh(5*time.Minute, imageVolumeLinuxSync)
 	after := l.sh(time.Minute, imageVolumeLinuxSample)
-	r := imageVolumeResult{SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
+	r := imageVolumeResult{QuiesceUS: quiesce, SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
 		WrittenBytes: (atoi(t, after, "IV_SECTORS") - atoi(t, before, "IV_SECTORS")) * 512,
 		UsedDelta:    atoi(t, after, "IV_USED") - atoi(t, before, "IV_USED")}
 	if _, ok := m["IV_US"]; ok {
@@ -596,11 +625,12 @@ func (l *imageVolumeLab) linuxMeasured(op func() map[string]string) imageVolumeR
 
 func (l *imageVolumeLab) windowsMeasured(op func() map[string]string) imageVolumeResult {
 	t := l.t
+	quiesce := l.quiesced(l.ps(imageVolumeQuiesce.Bound+time.Minute, imageVolumeQuiesce.windowsScript(imageVolumeWindowsWrittenCounter)))
 	before := l.ps(time.Minute, imageVolumeWindowsSample)
 	m := op()
 	sync := l.ps(5*time.Minute, imageVolumeWindowsSync)
 	after := l.ps(time.Minute, imageVolumeWindowsSample)
-	r := imageVolumeResult{SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
+	r := imageVolumeResult{QuiesceUS: quiesce, SyncUS: atoi(t, sync, "IV_SYNC_US"), Block: m["IV_BLOCK"], Values: m,
 		WrittenBytes: atoi(t, after, "IV_WRITTEN") - atoi(t, before, "IV_WRITTEN"),
 		UsedDelta:    atoi(t, after, "IV_USED") - atoi(t, before, "IV_USED")}
 	if _, ok := m["IV_US"]; ok {
@@ -796,11 +826,6 @@ func (l *imageVolumeLab) windowsCase() {
 	l.inPod(fresh, "writer", 2*time.Minute, "fresh", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
 	l.kubectl(3*time.Minute, "delete", "deployment", "iv-windows", "--wait=true")
 
-	l.vhdxCase()
-	l.refsCase()
-	if l.windowsSnap == "cimfs" {
-		l.hostProcessCase()
-	}
 }
 
 // The node-level prototypes below present their per-pod scratch at C:\scratch
@@ -1072,11 +1097,20 @@ func (l *imageVolumeLab) qualify() {
 	if l.cases["linux"] {
 		l.linuxCase()
 	}
-	if l.cases["windows"] {
+	if l.cases["windows-image-volume"] {
 		l.windowsCase()
-		if l.windowsSnap == "cimfs" {
-			l.reconfigureCase()
-		}
+	}
+	if l.cases["vhdx"] {
+		l.vhdxCase()
+	}
+	if l.cases["refs"] {
+		l.refsCase()
+	}
+	if l.cases["hostprocess"] {
+		l.hostProcessCase()
+	}
+	if l.cases["reconfigure"] {
+		l.reconfigureCase()
 	}
 	l.t.Log("IMAGE_VOLUME_WRITABLE_COMPLETE")
 }

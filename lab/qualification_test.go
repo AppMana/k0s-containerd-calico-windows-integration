@@ -738,7 +738,7 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 	}
 	health("baseline", wan)
 	if imageVolumes {
-		cases, err := readImageVolumeCases(os.Getenv)
+		cases, err := readImageVolumeCases(os.Getenv, windowsSnap)
 		if err != nil {
 			t.Fatal(err)
 		}
