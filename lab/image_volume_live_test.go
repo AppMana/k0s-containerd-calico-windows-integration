@@ -646,7 +646,7 @@ func (l *imageVolumeLab) linuxCase() {
 	t.Log(l.must(l.linux, time.Minute, "sh", "-c", "uname -r; cat /sys/module/overlay/parameters/metacopy; findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/k0s; command -v filefrag btrfs mkfs.xfs mkfs.btrfs || true; case "+l.backend.FS+" in xfs) xfs_info /var/lib/k0s;; btrfs) btrfs filesystem df /var/lib/k0s;; esac"))
 	const dir = "/var/lib/k0s/image-volume-build"
 	l.must(l.linux, 20*time.Minute, "sh", "-ec", imageVolumeLinuxImageScript, "build", dir, strconv.Itoa(imageVolumeLargeMiB), imageVolumeLinuxImage)
-	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.Snapshotter}
+	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.Snapshotter, LocalImport: true}
 	importCtx, cancel := context.WithTimeout(l.ctx, 20*time.Minute)
 	err := images.Import(importCtx, l.linux.Commands(), []string{dir + "/image.tar"}, false)
 	if err == nil {
