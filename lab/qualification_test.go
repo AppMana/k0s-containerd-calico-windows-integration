@@ -47,7 +47,14 @@ func TestLiveWindowsServiceEgress(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_WINDOWS_SERVICE_EGRESS") != "1" {
 		t.Skip("set LABCONTAINERS_WINDOWS_SERVICE_EGRESS=1 with the mixed-OS qualification inputs")
 	}
-	qualifyK0sWindowsNetworkMode(t, true, false, true)
+	qualifyK0sWindowsNetworkMode(t, true, false, "windows-service-egress.sh")
+}
+
+func TestLiveWindowsACLChurn(t *testing.T) {
+	if os.Getenv("LABCONTAINERS_WINDOWS_ACL_CHURN") != "1" {
+		t.Skip("set LABCONTAINERS_WINDOWS_ACL_CHURN=1 with the mixed-OS qualification inputs")
+	}
+	qualifyK0sWindowsNetworkMode(t, true, false, "windows-acl-churn.sh")
 }
 
 func qualificationTopology(linux, windows *types.NodeDefinition, wanImage string) *core.Config {
@@ -100,7 +107,7 @@ func TestQualificationWANIsExplicit(t *testing.T) {
 }
 
 func qualifyK0sWindowsNetwork(t *testing.T, wan bool) {
-	qualifyK0sWindowsNetworkMode(t, wan, false, false)
+	qualifyK0sWindowsNetworkMode(t, wan, false, "")
 }
 
 func TestLiveK0sWindowsRuntimeUpgradeBaseline(t *testing.T) {
@@ -113,7 +120,7 @@ func TestLiveK0sWindowsRuntimeUpgradeBaseline(t *testing.T) {
 	if os.Getenv("LABCONTAINERS_KUBERNETES_CRASH_VERIFY") != "" {
 		t.Fatal("baseline preparation is not crash verification")
 	}
-	qualifyK0sWindowsNetworkMode(t, true, true, false)
+	qualifyK0sWindowsNetworkMode(t, true, true, "")
 }
 
 func validateIPv6Consumer(workload []byte, marker string, upgradeBaseline bool) error {
@@ -127,7 +134,10 @@ func validateIPv6Consumer(workload []byte, marker string, upgradeBaseline bool) 
 	return nil
 }
 
-func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline, serviceEgress bool) {
+// gate names a script in this directory that runs on the Linux controller
+// after the baseline health matrix and decides the test; empty runs the
+// link-outage qualification.
+func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline bool, gate string) {
 	vyosImage := ""
 	if wan {
 		vyosImage = os.Getenv("LABCONTAINERS_VYOS_IMAGE")
@@ -698,16 +708,19 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		}
 	}
 	health("baseline", wan)
-	if serviceEgress {
+	if gate != "" {
 		installServiceEgressCandidate(t, ctx, windows, linux)
-		data, err := os.ReadFile("windows-service-egress.sh")
+		data, err := os.ReadFile(gate)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := linux.Put(ctx, "/tmp/windows-service-egress.sh", 0755, data); err != nil {
+		if err := linux.Put(ctx, "/tmp/"+gate, 0755, data); err != nil {
 			t.Fatal(err)
 		}
-		t.Log(string(run(linux, "bash", "/tmp/windows-service-egress.sh")))
+		t.Log(string(run(linux, "bash", "/tmp/"+gate)))
+		if gate == "windows-acl-churn.sh" {
+			recreateWindowsSandbox(t, windows, linux, exec, run, linuxIP, linuxServiceIP)
+		}
 		return
 	}
 	verifyToR()
