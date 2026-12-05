@@ -357,20 +357,35 @@ spec:
 	}
 }
 
+// followWindowsFelix streams the Windows Felix log into a guest file from now
+// until stop is called. At debug level the container log rotates within
+// minutes, so a single "kubectl logs" afterwards would return only the newest
+// file.
+func followWindowsFelix(ctx context.Context, linux *client.Node) (stop func() ([]byte, error), err error) {
+	const path = "/tmp/felix-windows-follow.log"
+	since := time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+	pid, err := linux.Commands().Exec(ctx, "bash", "-c",
+		"nohup k0s kubectl -n kube-system logs -f ds/calico-node-windows -c felix --since-time="+since+" >"+path+" 2>&1 </dev/null & echo $!")
+	if err != nil {
+		return nil, fmt.Errorf("start felix log follow: %w", err)
+	}
+	return func() ([]byte, error) {
+		time.Sleep(5 * time.Second)
+		if _, err := linux.Commands().Exec(ctx, "kill", strings.TrimSpace(string(pid))); err != nil {
+			return nil, fmt.Errorf("felix log follow ended before the gate did: %w", err)
+		}
+		return linux.Commands().Exec(ctx, "cat", path)
+	}, nil
+}
+
 // reportFelixWrites classifies the ACL writes Windows Felix issued per
 // workload in the churn gate's quiet and churn phases: changes, reorders
 // (same rules, addresses in another order) and byte-identical repeats, with
-// the gaps between a workload's consecutive writes.
-func reportFelixWrites(t *testing.T, ctx context.Context, linux *client.Node, gateOut []byte, since time.Time) {
+// the gaps between a workload's consecutive writes. The log must cover the
+// whole gate; the first and last captured writes are reported against the
+// phase bounds.
+func reportFelixWrites(t *testing.T, gateOut, logs []byte) {
 	t.Helper()
-	lctx, done := context.WithTimeout(ctx, 2*time.Minute)
-	defer done()
-	logs, err := linux.Commands().Exec(lctx, "k0s", "kubectl", "-n", "kube-system", "logs", "ds/calico-node-windows", "-c", "felix",
-		"--since-time="+since.UTC().Format(time.RFC3339))
-	if err != nil {
-		t.Errorf("felix logs: %v", err)
-		return
-	}
 	classes, err := classifyFelixWrites(string(gateOut), string(logs))
 	if err != nil {
 		t.Errorf("classify Felix ACL writes: %v", err)
