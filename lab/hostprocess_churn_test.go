@@ -73,7 +73,7 @@ func TestHostProcessLogMatches(t *testing.T) {
 
 func TestHostProcessInventoryDiff(t *testing.T) {
 	before := map[string]string{"IV_HP_CIM_VOLUMES": "3", "IV_HP_GETVOLUME_CIMFS": "3", "IV_HP_NOMOUNT_VOLUMES": "4", "IV_HP_SNAPSHOTS": "10", "IV_HP_SNAPSHOT_DIRS": "10",
-		"IV_HP_BINDFLT_INSTANCES": "2", "IV_HP_BINDFLT_MAPPINGS": "n/a", "IV_HP_COMPUTE_SYSTEMS": "0", "IV_HP_CRI_OBJECTS": "0", "IV_HP_DUMPS": "0", "IV_HP_VOLUMES_FS": "NTFS:2;CimFS:3"}
+		"IV_HP_BINDFLT_INSTANCES": "2", "IV_HP_BINDFLT_MAPPINGS": "n/a", "IV_HP_COMPUTE_SYSTEMS": "0", "IV_HP_COMPUTE_PROCESSES": "0", "IV_HP_CRI_OBJECTS": "0", "IV_HP_DUMPS": "0", "IV_HP_VOLUMES_FS": "NTFS:2;CimFS:3"}
 	same := map[string]string{}
 	for k, v := range before {
 		same[k] = v
@@ -108,6 +108,15 @@ func TestHostProcessHeartbeat(t *testing.T) {
 	}
 	if fine.lost() {
 		t.Fatalf("two misses in a row is not lost: %+v", fine)
+	}
+}
+
+func TestHostProcessImageScriptReportsTheImportedDigest(t *testing.T) {
+	script := hostProcessImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "cimfs")
+	for _, want := range []string{`images import --local --snapshotter cimfs $archive`, `-eq '` + hostProcessImage + `'`, `"IV_HP_IMAGE_DIGEST=`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("missing %q in\n%s", want, script)
+		}
 	}
 }
 

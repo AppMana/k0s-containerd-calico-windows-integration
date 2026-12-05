@@ -168,6 +168,9 @@ func (l *imageVolumeLab) hostProcessCase() {
 	}
 	imported := l.ps(30*time.Minute, hostProcessImageScript(l.windowsCtr, l.windowsSnap))
 	l.report("windows", "hostprocess/"+string(l.windowsSnap), "image", imageVolumeResult{}, imported)
+	if imported["IV_HP_IMAGE_DIGEST"] != hostProcessImageDigest {
+		t.Fatalf("imported %s at %s, want %s", hostProcessImage, imported["IV_HP_IMAGE_DIGEST"], hostProcessImageDigest)
+	}
 	images := runtimeimages.Images{Command: l.windowsCtr, Snapshotter: string(l.windowsSnap)}
 	if err := images.RequireReady(l.ctx, l.windows.Commands(), []string{hostProcessImage}); err != nil {
 		t.Fatal(err)

@@ -21,6 +21,7 @@ const (
 	hostProcessNamespace      = "hp-churn"
 	hostProcessCycleLabel     = "hp-cycle"
 	hostProcessImage          = "ghcr.io/appmana/spegel:v0.8.0-windows.2-windows-amd64"
+	hostProcessImageDigest    = "sha256:7c48f6abfe17c81825148246edc0174c07508da70ff6819263b3ef470e8bc75f"
 	hostProcessSerialCycles   = 200
 	hostProcessParallelCycles = 100
 	hostProcessParallelPods   = 4
@@ -84,7 +85,7 @@ func hostProcessLogMatches(log string) (map[string]int, []string) {
 var hostProcessInventoryKeys = []string{
 	"IV_HP_VOLUMES_FS", "IV_HP_CIM_VOLUMES", "IV_HP_GETVOLUME_CIMFS", "IV_HP_NOMOUNT_VOLUMES",
 	"IV_HP_SNAPSHOTS", "IV_HP_SNAPSHOT_DIRS", "IV_HP_BINDFLT_INSTANCES", "IV_HP_BINDFLT_MAPPINGS",
-	"IV_HP_COMPUTE_SYSTEMS", "IV_HP_CRI_OBJECTS", "IV_HP_DUMPS",
+	"IV_HP_COMPUTE_SYSTEMS", "IV_HP_COMPUTE_PROCESSES", "IV_HP_CRI_OBJECTS", "IV_HP_DUMPS",
 }
 
 func hostProcessInventoryDiff(before, after map[string]string) []string {
@@ -145,8 +146,10 @@ if($got -ne $want){throw "hostprocess image archive digest $got, want $want"}
 "IV_HP_ARCHIVE_SHA256=$got"
 %s --namespace k8s.io images import --local --snapshotter %s $archive
 if($LASTEXITCODE -ne 0){throw 'hostprocess image import'}
-"IV_HP_IMPORTED=1"
-`, psInvocation(ctr), snapshotter)
+$row=@(%s --namespace k8s.io images ls | Where-Object { ($_ -split '\s+')[0] -eq '%s' })
+if($row.Count -ne 1){throw "expected one image row for %s, found $($row.Count)"}
+"IV_HP_IMAGE_DIGEST=$(($row[0] -split '\s+')[2])"
+`, psInvocation(ctr), snapshotter, psInvocation(ctr), hostProcessImage, hostProcessImage)
 }
 
 const hostProcessCRIFilter = `labels.io.kubernetes.pod.namespace==` + hostProcessNamespace
@@ -186,6 +189,7 @@ if(-not (Test-Path -LiteralPath $root)){throw "no snapshotter directory $root"}
 "IV_HP_BINDFLT_INSTANCES=$(@(fltmc instances -f bindflt 2>$null | Where-Object { $_ -match '^\s*bindflt\s' }).Count)"
 if(Get-Command Get-BindFilterMapping -ErrorAction SilentlyContinue){ "IV_HP_BINDFLT_MAPPINGS=$(@(Get-BindFilterMapping).Count)" } else { 'IV_HP_BINDFLT_MAPPINGS=n/a' }
 if(Get-Command hcsdiag.exe -ErrorAction SilentlyContinue){ "IV_HP_COMPUTE_SYSTEMS=$(@(hcsdiag.exe list | Where-Object { $_.Trim() }).Count)" } else { 'IV_HP_COMPUTE_SYSTEMS=n/a' }
+if(Get-Command Get-ComputeProcess -ErrorAction SilentlyContinue){ "IV_HP_COMPUTE_PROCESSES=$(@(Get-ComputeProcess).Count)" } else { 'IV_HP_COMPUTE_PROCESSES=n/a' }
 "IV_HP_CRI_OBJECTS=$(@(Ctr containers ls -q '%s' | Where-Object { $_.Trim() }).Count)"
 "IV_HP_DUMPS=$(@(Get-Item C:\Windows\MEMORY.DMP -Force -ErrorAction SilentlyContinue).Count + @(Get-ChildItem C:\Windows\Minidump -Filter *.dmp -Force -ErrorAction SilentlyContinue).Count)"
 `, psInvocation(ctr), snapshotter, snapshotter, hostProcessCRIFilter)
