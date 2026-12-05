@@ -373,7 +373,7 @@ if($d.Count -ne 1){throw "expected one physical disk holding C:, found $($d.Coun
 `
 
 const imageVolumeWindowsSync = `$ErrorActionPreference='Stop'
-$w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSystemType -eq 'NTFS' } | ForEach-Object { Write-VolumeCache -ObjectId $_.ObjectId -ErrorAction SilentlyContinue }; $w.Stop()
+$w=[Diagnostics.Stopwatch]::StartNew(); Get-Volume | Where-Object { $_.FileSystemType -in 'NTFS','ReFS' } | ForEach-Object { Write-VolumeCache -ObjectId $_.ObjectId -ErrorAction SilentlyContinue }; $w.Stop()
 "IV_SYNC_US=$([long]($w.Elapsed.Ticks/10))"
 `
 
@@ -798,70 +798,270 @@ func (l *imageVolumeLab) windowsCase() {
 	l.kubectl(3*time.Minute, "delete", "deployment", "iv-windows", "--wait=true")
 
 	l.vhdxCase()
+	l.refsCase()
 }
 
+// The node-level prototypes below present their per-pod scratch at C:\scratch
+// on the node and run the container cases' own operations there
+// (imageVolumeWindowsOps), so every number is comparable with the cimfs
+// scratch layer. Their base holds the same files as the image.
+const imageVolumePrototypeBase = `function DiskPart([string[]]$lines) { $f=Join-Path $env:TEMP 'iv-diskpart.txt'; [IO.File]::WriteAllLines($f,$lines); $o = diskpart.exe /s $f; if($LASTEXITCODE -ne 0){throw ($o -join ' ')} }
+function Build-Base([string]$dir, [int]$mib) {
+  New-Item -ItemType Directory "$dir\data" | Out-Null
+  $rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
+  foreach($f in 'large','append'){ $s=[IO.File]::Create("$dir\data\$f.bin"); try { for($i=0;$i -lt ($mib/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
+  $utf8=New-Object Text.UTF8Encoding $false; $nl=[string][char]10
+  [IO.File]::WriteAllText("$dir\data\hello.txt", 'image content'+$nl, $utf8)
+  [IO.File]::WriteAllText("$dir\data\settings.asset", 'settings v1'+$nl, $utf8)
+  [IO.File]::WriteAllText("$dir\data\obsolete.txt", 'obsolete'+$nl, $utf8)
+}
+function Us($w) { [long]($w.Elapsed.Ticks/10) }
+`
+
 // vhdxCase prototypes a writable image volume as a VHDX differencing disk: a
-// base VHDX holding the image's files, and a child per pod. Copy-on-write is
-// at the virtual disk's block granularity, below NTFS. It is measured on the
-// node with the same operations as the container cases.
-const imageVolumeVHDXSetup = `$ErrorActionPreference='Stop'
+// read-only base VHDX holding the image's files and a child per pod, mounted
+// at C:\scratch. Copy-on-write is at the virtual disk's block granularity,
+// below NTFS.
+const imageVolumeVHDXSetup = imageVolumePrototypeBase + `$ErrorActionPreference='Stop'
 $root='C:\ivvhd'
-if(Test-Path $root){throw 'stale VHDX prototype directory'}
-New-Item -ItemType Directory -Force "$root\base","$root\child" | Out-Null
-function DiskPart($text) { $f="$root\dp.txt"; [IO.File]::WriteAllText($f,$text); $o = diskpart.exe /s $f; if($LASTEXITCODE -ne 0){throw ($o -join "`+"`n"+`")} }
+if((Test-Path $root) -or (Test-Path C:\scratch)){throw 'stale prototype directory'}
+New-Item -ItemType Directory -Force "$root\base",C:\scratch | Out-Null
 $w=[Diagnostics.Stopwatch]::StartNew()
-DiskPart "create vdisk file=$root\base.vhdx maximum=8192 type=expandable`+"`r`n"+`select vdisk file=$root\base.vhdx`+"`r`n"+`attach vdisk`+"`r`n"+`create partition primary`+"`r`n"+`format fs=ntfs quick label=ivbase`+"`r`n"+`assign mount=$root\base`+"`r`n"+`"
-New-Item -ItemType Directory "$root\base\data" | Out-Null
-$rng=[Security.Cryptography.RandomNumberGenerator]::Create(); $buf=New-Object byte[] 4194304
-foreach($f in 'large','append'){ $s=[IO.File]::Create("$root\base\data\$f.bin"); try { for($i=0;$i -lt (%d/4);$i++){ $rng.GetBytes($buf); $s.Write($buf,0,$buf.Length) } } finally { $s.Dispose() } }
-DiskPart "select vdisk file=$root\base.vhdx`+"`r`n"+`select partition 1`+"`r`n"+`remove mount=$root\base`+"`r`n"+`detach vdisk`+"`r`n"+`"
+DiskPart @("create vdisk file=$root\base.vhdx maximum=8192 type=expandable","select vdisk file=$root\base.vhdx","attach vdisk","create partition primary","format fs=ntfs quick label=ivbase","assign mount=$root\base")
+Build-Base "$root\base" %d
+DiskPart @("select vdisk file=$root\base.vhdx","select partition 1","remove mount=$root\base","detach vdisk")
 Set-ItemProperty "$root\base.vhdx" -Name IsReadOnly -Value $true
 $w.Stop()
-"IV_BASE_BUILD_US=$([long]($w.Elapsed.Ticks/10))"
+"IV_BASE_BUILD_US=$(Us $w)"
 "IV_BASE_VHDX_BYTES=$((Get-Item $root\base.vhdx).Length)"
-$w=[Diagnostics.Stopwatch]::StartNew()
-DiskPart "create vdisk file=$root\child.vhdx parent=$root\base.vhdx`+"`r`n"+`select vdisk file=$root\child.vhdx`+"`r`n"+`attach vdisk`+"`r`n"+`select partition 1`+"`r`n"+`assign mount=$root\child`+"`r`n"+`"
-$w.Stop()
-"IV_CHILD_ATTACH_US=$([long]($w.Elapsed.Ticks/10))"
-"IV_CHILD_VHDX_BYTES=$((Get-Item $root\child.vhdx).Length)"
-if(-not (Test-Path "$root\child\data\large.bin")){throw 'child does not show the base content'}
 `
 
-const imageVolumeVHDXOps = `$ErrorActionPreference='Stop'
-$op=$args[0]
-$b=New-Object byte[] 4096; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
-$p = if($op -eq 'append'){'C:\ivvhd\child\data\append.bin'} else {'C:\ivvhd\child\data\large.bin'}
-$w=[Diagnostics.Stopwatch]::StartNew(); $s=[IO.File]::Open($p,'Open','ReadWrite','None'); try { if($op -eq 'append'){$null=$s.Seek(0,'End')} else {$null=$s.Seek([long]$args[1],'Begin')}; $s.Write($b,0,4096) } finally { $s.Dispose() }; $w.Stop()
-"IV_US=$([long]($w.Elapsed.Ticks/10))"
-"IV_CHILD_VHDX_BYTES=$((Get-Item C:\ivvhd\child.vhdx).Length)"
-`
-
-const imageVolumeVHDXTeardown = `$ErrorActionPreference='Stop'
+// One pod's volume: create the child, attach it and mount it at C:\scratch.
+const imageVolumeVHDXAttach = imageVolumePrototypeBase + `$ErrorActionPreference='Stop'
 $root='C:\ivvhd'
 $w=[Diagnostics.Stopwatch]::StartNew()
-[IO.File]::WriteAllText("$root\dp.txt","select vdisk file=$root\child.vhdx`+"`r`n"+`select partition 1`+"`r`n"+`remove mount=$root\child`+"`r`n"+`detach vdisk`+"`r`n"+`")
-$o = diskpart.exe /s "$root\dp.txt"; if($LASTEXITCODE -ne 0){throw ($o -join "`+"`n"+`")}
-Remove-Item "$root\child.vhdx"
-$w.Stop()
-"IV_RECLAIM_US=$([long]($w.Elapsed.Ticks/10))"
+DiskPart @("create vdisk file=$root\child.vhdx parent=$root\base.vhdx")
+$w.Stop(); "IV_CREATE_US=$(Us $w)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+DiskPart @("select vdisk file=$root\child.vhdx","attach vdisk","select partition 1","assign mount=C:\scratch")
+$w.Stop(); "IV_ATTACH_US=$(Us $w)"
+"IV_CHILD_VHDX_BYTES=$((Get-Item $root\child.vhdx).Length)"
+if(-not (Test-Path C:\scratch\data\large.bin)){throw 'child does not show the base content'}
 `
 
-func (l *imageVolumeLab) vhdxCase() {
-	setup := l.ps(45*time.Minute, fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB))
-	l.report("windows", "vhdx-differencing", "setup", imageVolumeResult{}, setup)
-	probe := l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `fsutil fsinfo sectorinfo C:\ivvhd\child | Select-String 'Granularity|Alignment'; Get-Volume -FilePath C:\ivvhd\child\data | Format-List FileSystemLabel,FileSystemType,AllocationUnitSize`)
-	l.t.Logf("VHDX child volume: %s %s", probe.Stdout, probe.Stderr)
-	for _, op := range []struct{ name, arg string }{{"first-write-4k-at-1g-of-2g", "write 1073741824"}, {"second-write-4k", "write 4096"}, {"append-4k-to-2g", "append"}} {
-		var m map[string]string
-		r := l.windowsMeasured(func() map[string]string {
-			m = l.ps(10*time.Minute, "& {"+imageVolumeVHDXOps+"} "+op.arg)
-			return m
-		})
-		l.report("windows", "vhdx-differencing", op.name, r, map[string]string{"IV_CHILD_VHDX_BYTES": m["IV_CHILD_VHDX_BYTES"]})
+const imageVolumeVHDXDetach = imageVolumePrototypeBase + `$ErrorActionPreference='Stop'
+$root='C:\ivvhd'
+"IV_CHILD_VHDX_BYTES=$((Get-Item $root\child.vhdx).Length)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+DiskPart @("select vdisk file=$root\child.vhdx","select partition 1","remove mount=C:\scratch","detach vdisk")
+$w.Stop(); "IV_DETACH_US=$(Us $w)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+Remove-Item "$root\child.vhdx"
+$w.Stop(); "IV_DELETE_US=$(Us $w)"
+`
+
+const imageVolumeVHDXCleanup = `$ErrorActionPreference='Stop'
+Set-ItemProperty C:\ivvhd\base.vhdx -Name IsReadOnly -Value $false
+Remove-Item -Recurse -Force C:\ivvhd
+Remove-Item -Force C:\scratch
+`
+
+// imageVolumeOnNode runs one of the container cases' operations against the
+// node's C:\scratch.
+func imageVolumeOnNode(op ...string) string {
+	return "& {" + imageVolumeWindowsOps + "} " + strings.Join(op, " ")
+}
+
+// prototypeOps measures the container cases' write, rewrite, append and Unity
+// operations against C:\scratch and reports them under backend.
+func (l *imageVolumeLab) prototypeOps(backend string, sample string) {
+	for _, op := range []struct {
+		name string
+		args []string
+	}{
+		{"first-write-4k-at-1g-of-2g", []string{"write", "1073741824"}},
+		{"second-write-4k", []string{"write", "4096"}},
+		{"append-4k-to-2g", []string{"append"}},
+		{"unity-semantics-and-1000-file-churn", []string{"semantics"}},
+	} {
+		r := l.windowsMeasured(func() map[string]string { return l.ps(15*time.Minute, imageVolumeOnNode(op.args...)) })
+		extra := l.ps(time.Minute, sample)
+		for k, v := range r.Values {
+			if k == "IV_SEMANTICS_US" || k == "IV_CHURN_US" || k == "IV_CROSS_VOLUME_REPLACE" {
+				extra[k] = v
+			}
+		}
+		l.report("windows", backend, op.name, r, extra)
 	}
-	teardown := l.windowsMeasured(func() map[string]string { return l.ps(5*time.Minute, imageVolumeVHDXTeardown) })
-	l.report("windows", "vhdx-differencing", "teardown", teardown, teardown.Values)
-	l.must(l.windows, 5*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference='Stop'; Set-ItemProperty C:\ivvhd\base.vhdx -Name IsReadOnly -Value $false; Remove-Item -Recurse -Force C:\ivvhd`)
+}
+
+// prototypeLoop times imageVolumePodLoops pod lifetimes: attach, one 4 KiB
+// write into the large file, detach and reclaim.
+const imageVolumePodLoops = 5
+
+func (l *imageVolumeLab) prototypeLoop(backend, attach, detach string) {
+	for i := 1; i <= imageVolumePodLoops; i++ {
+		var values map[string]string
+		r := l.windowsMeasured(func() map[string]string {
+			values = l.ps(10*time.Minute, attach)
+			for k, v := range l.ps(10*time.Minute, imageVolumeOnNode("write", "1073741824")) {
+				if k == "IV_US" {
+					values["IV_WRITE_US"] = v
+				}
+			}
+			for k, v := range l.ps(10*time.Minute, detach) {
+				values[k] = v
+			}
+			return values
+		})
+		l.report("windows", backend, fmt.Sprintf("pod-loop-%d", i), r, values)
+	}
+}
+
+func (l *imageVolumeLab) vhdxCase() {
+	const backend = "vhdx-differencing"
+	setup := l.ps(45*time.Minute, fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB))
+	l.report("windows", backend, "setup", imageVolumeResult{}, setup)
+	attached := l.windowsMeasured(func() map[string]string { return l.ps(10*time.Minute, imageVolumeVHDXAttach) })
+	l.report("windows", backend, "attach", attached, attached.Values)
+	probe := l.exec(l.windows, 30*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `fsutil fsinfo sectorinfo C:\scratch | Select-String 'Granularity|Alignment'; Get-Volume -FilePath C:\scratch\data | Format-List FileSystemLabel,FileSystemType,AllocationUnitSize`)
+	l.t.Logf("VHDX child volume: %s %s", probe.Stdout, probe.Stderr)
+	l.prototypeOps(backend, `"IV_CHILD_VHDX_BYTES=$((Get-Item C:\ivvhd\child.vhdx).Length)"`)
+	teardown := l.windowsMeasured(func() map[string]string { return l.ps(10*time.Minute, imageVolumeVHDXDetach) })
+	l.report("windows", backend, "teardown", teardown, teardown.Values)
+	l.prototypeLoop(backend, imageVolumeVHDXAttach, imageVolumeVHDXDetach)
+	l.must(l.windows, 5*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", imageVolumeVHDXCleanup)
+}
+
+// refsCase prototypes a writable image volume as a ReFS block clone: the
+// image's files live once on a ReFS volume, and each pod gets a directory
+// tree whose files share every cluster with them through
+// FSCTL_DUPLICATE_EXTENTS_TO_FILE, presented at C:\scratch by a junction.
+// ReFS copies a cluster on its first write. The ReFS volume is a VHDX on C:,
+// so the node's C: counters still see every byte it writes.
+const imageVolumeRefsClone = `Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class RefsClone {
+  [StructLayout(LayoutKind.Sequential)]
+  struct DuplicateExtentsData { public IntPtr FileHandle; public long SourceFileOffset; public long TargetFileOffset; public long ByteCount; }
+  const uint FsctlDuplicateExtentsToFile = 0x00098344;
+  const uint FsctlSetSparse = 0x000900C4;
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool DeviceIoControl(SafeFileHandle h, uint code, ref DuplicateExtentsData input, int inputSize, IntPtr output, int outputSize, out int returned, IntPtr overlapped);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr input, int inputSize, IntPtr output, int outputSize, out int returned, IntPtr overlapped);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool GetDiskFreeSpace(string root, out uint sectorsPerCluster, out uint bytesPerSector, out uint freeClusters, out uint totalClusters);
+  public static long Cluster(string root) {
+    uint spc, bps, f, t;
+    if (!GetDiskFreeSpace(root, out spc, out bps, out f, out t)) throw new System.ComponentModel.Win32Exception();
+    return (long)spc * bps;
+  }
+  public static int Tree(string src, string dst, long cluster) {
+    Directory.CreateDirectory(dst);
+    int files = 0;
+    foreach (var d in Directory.GetDirectories(src)) files += Tree(d, Path.Combine(dst, Path.GetFileName(d)), cluster);
+    foreach (var f in Directory.GetFiles(src)) { File(f, Path.Combine(dst, Path.GetFileName(f)), cluster); files++; }
+    return files;
+  }
+  static void File(string src, string dst, long cluster) {
+    using (var s = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
+    using (var d = new FileStream(dst, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+      long length = s.Length;
+      int r;
+      if ((System.IO.File.GetAttributes(src) & FileAttributes.SparseFile) != 0 && !DeviceIoControl(d.SafeFileHandle, FsctlSetSparse, IntPtr.Zero, 0, IntPtr.Zero, 0, out r, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception();
+      d.SetLength(length);
+      const long chunk = 1L << 30;
+      for (long o = 0; o < length; o += chunk) {
+        long n = Math.Min(chunk, length - o);
+        var x = new DuplicateExtentsData { FileHandle = s.SafeFileHandle.DangerousGetHandle(), SourceFileOffset = o, TargetFileOffset = o, ByteCount = (n + cluster - 1) / cluster * cluster };
+        if (!DeviceIoControl(d.SafeFileHandle, FsctlDuplicateExtentsToFile, ref x, Marshal.SizeOf(x), IntPtr.Zero, 0, out r, IntPtr.Zero)) throw new System.ComponentModel.Win32Exception();
+      }
+    }
+  }
+}
+'@
+`
+
+const imageVolumeRefsSetup = imageVolumePrototypeBase + `$ErrorActionPreference='Stop'
+$root='C:\ivrefs'
+if((Test-Path $root) -or (Test-Path C:\scratch)){throw 'stale prototype directory'}
+New-Item -ItemType Directory -Force "$root\vol" | Out-Null
+$w=[Diagnostics.Stopwatch]::StartNew()
+DiskPart @("create vdisk file=$root\refs.vhdx maximum=16384 type=expandable","select vdisk file=$root\refs.vhdx","attach vdisk","create partition primary","format fs=refs quick label=ivrefs","assign mount=$root\vol")
+$w.Stop(); "IV_VOLUME_US=$(Us $w)"
+$v=Get-Volume -FilePath "$root\vol"
+if($v.FileSystemType -ne 'ReFS'){throw "expected ReFS, found $($v.FileSystemType)"}
+"IV_ALLOCATION_UNIT=$($v.AllocationUnitSize)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+Build-Base "$root\vol\base" %d
+$w.Stop(); "IV_BASE_BUILD_US=$(Us $w)"
+"IV_REFS_FREE=$((Get-Volume -FilePath "$root\vol").SizeRemaining)"
+"IV_REFS_VHDX_BYTES=$((Get-Item $root\refs.vhdx).Length)"
+`
+
+// One pod's volume: clone the base tree and present it at C:\scratch.
+const imageVolumeRefsAttach = imageVolumePrototypeBase + imageVolumeRefsClone + `$ErrorActionPreference='Stop'
+$vol='C:\ivrefs\vol'
+$before=(Get-Volume -FilePath $vol).SizeRemaining
+$w=[Diagnostics.Stopwatch]::StartNew()
+$files=[RefsClone]::Tree("$vol\base", "$vol\pod", [RefsClone]::Cluster("$vol\"))
+New-Item -ItemType Junction -Path C:\scratch -Target "$vol\pod" | Out-Null
+$w.Stop(); "IV_CLONE_US=$(Us $w)"; "IV_CLONED_FILES=$files"
+"IV_REFS_USED_BY_CLONE=$($before-(Get-Volume -FilePath $vol).SizeRemaining)"
+$h={ param($p) $s=[IO.File]::OpenRead($p); try { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)).Replace('-','') } finally { $s.Dispose() } }
+foreach($f in 'hello.txt','settings.asset','obsolete.txt'){ if((& $h "$vol\base\data\$f") -ne (& $h "C:\scratch\data\$f")){throw "clone of $f differs"} }
+`
+
+const imageVolumeRefsDetach = `$ErrorActionPreference='Stop'
+$vol='C:\ivrefs\vol'
+$before=(Get-Volume -FilePath $vol).SizeRemaining
+$w=[Diagnostics.Stopwatch]::StartNew()
+[IO.Directory]::Delete('C:\scratch')
+Remove-Item -Recurse -Force "$vol\pod"
+$w.Stop(); "IV_DELETE_US=$([long]($w.Elapsed.Ticks/10))"
+"IV_REFS_FREED=$((Get-Volume -FilePath $vol).SizeRemaining-$before)"
+`
+
+// The base must be untouched by the pod's writes and the pod must hold them.
+const imageVolumeRefsIsolation = `$ErrorActionPreference='Stop'
+function Block($p, $o) { $s=[IO.File]::Open($p,'Open','Read','ReadWrite'); try { $b=New-Object byte[] 4096; $null=$s.Seek($o,'Begin'); $n=0; while($n -lt 4096){ $r=$s.Read($b,$n,4096-$n); if($r -le 0){throw 'short read'}; $n+=$r }; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower() } finally { $s.Dispose() } }
+if((Block C:\ivrefs\vol\base\data\large.bin 1073741824) -ne $args[0]){throw 'base changed or clone did not start from the base'}
+if((Block C:\scratch\data\large.bin 1073741824) -ne $args[1]){throw 'pod does not hold its write'}
+if((Get-Item C:\ivrefs\vol\base\data\append.bin).Length -ne (Get-Item C:\scratch\data\append.bin).Length-4096){throw 'append leaked into the base or missing'}
+'IV_ISOLATION=ok'
+`
+
+const imageVolumeRefsCleanup = `$ErrorActionPreference='Stop'
+$root='C:\ivrefs'
+[IO.File]::WriteAllLines("$env:TEMP\iv-diskpart.txt", @("select vdisk file=$root\refs.vhdx","select partition 1","remove mount=$root\vol","detach vdisk"))
+$o = diskpart.exe /s "$env:TEMP\iv-diskpart.txt"; if($LASTEXITCODE -ne 0){throw ($o -join ' ')}
+Remove-Item -Recurse -Force $root
+`
+
+func (l *imageVolumeLab) refsCase() {
+	const backend = "refs-block-clone"
+	setup := l.ps(45*time.Minute, fmt.Sprintf(imageVolumeRefsSetup, imageVolumeLargeMiB))
+	l.report("windows", backend, "setup", imageVolumeResult{}, setup)
+	original := l.ps(time.Minute, imageVolumeOnNodeBlock(`C:\ivrefs\vol\base\data\large.bin`))
+	attached := l.windowsMeasured(func() map[string]string { return l.ps(10*time.Minute, imageVolumeRefsAttach) })
+	l.report("windows", backend, "attach", attached, attached.Values)
+	free := `"IV_REFS_FREE=$((Get-Volume -FilePath C:\ivrefs\vol).SizeRemaining)"; "IV_REFS_VHDX_BYTES=$((Get-Item C:\ivrefs\refs.vhdx).Length)"`
+	l.prototypeOps(backend, free)
+	written := l.ps(time.Minute, imageVolumeOnNodeBlock(`C:\scratch\data\large.bin`))
+	l.ps(time.Minute, "& {"+imageVolumeRefsIsolation+"} "+original["IV_BLOCK"]+" "+written["IV_BLOCK"])
+	teardown := l.windowsMeasured(func() map[string]string { return l.ps(10*time.Minute, imageVolumeRefsDetach) })
+	l.report("windows", backend, "teardown", teardown, teardown.Values)
+	l.prototypeLoop(backend, imageVolumeRefsAttach, imageVolumeRefsDetach)
+	l.must(l.windows, 5*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", imageVolumeRefsCleanup)
+}
+
+// imageVolumeOnNodeBlock hashes the 4 KiB block 1 GiB into a file.
+func imageVolumeOnNodeBlock(path string) string {
+	return fmt.Sprintf(`$ErrorActionPreference='Stop'; $s=[IO.File]::Open('%s','Open','Read','ReadWrite'); try { $b=New-Object byte[] 4096; $null=$s.Seek(1073741824,'Begin'); $n=0; while($n -lt 4096){ $r=$s.Read($b,$n,4096-$n); if($r -le 0){throw 'short read'}; $n+=$r }; "IV_BLOCK=$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','').ToLower())" } finally { $s.Dispose() }`, path)
 }
 
 func (l *imageVolumeLab) qualify() {

@@ -353,7 +353,11 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
 		"image": imageVolumeWindowsImageScript(`C:\stage\bin\ctr.exe`, "cimfs"),
-		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-ops": imageVolumeVHDXOps, "vhdx-teardown": imageVolumeVHDXTeardown,
+		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-attach": imageVolumeVHDXAttach,
+		"vhdx-detach": imageVolumeVHDXDetach, "vhdx-cleanup": imageVolumeVHDXCleanup,
+		"refs-setup": fmt.Sprintf(imageVolumeRefsSetup, imageVolumeLargeMiB), "refs-attach": imageVolumeRefsAttach,
+		"refs-detach": imageVolumeRefsDetach, "refs-isolation": imageVolumeRefsIsolation, "refs-cleanup": imageVolumeRefsCleanup,
+		"on-node-write": imageVolumeOnNode("write", "1073741824"), "on-node-block": imageVolumeOnNodeBlock(`C:\scratch\data\large.bin`),
 	}
 	for name, script := range scripts {
 		path := filepath.Join(t.TempDir(), name+".ps1")
@@ -365,6 +369,18 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 		if err != nil || len(strings.TrimSpace(string(out))) != 0 {
 			t.Fatalf("%s: %s %v", name, out, err)
 		}
+	}
+}
+
+func TestImageVolumeRefsCloneCompiles(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command",
+		imageVolumeRefsClone+`; [RefsClone].GetMethod('Tree').Name`).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "Tree" {
+		t.Fatalf("%s %v", out, err)
 	}
 }
 
