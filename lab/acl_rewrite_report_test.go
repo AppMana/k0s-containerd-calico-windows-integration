@@ -22,6 +22,18 @@ func TestEchoProbeSeparatesLateRepliesFromLostAndResetFlows(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
+	// A socket error thrown by the read or write itself, TimedOut included
+	// (TCP gave up retransmitting), is a broken connection: the probe closes it.
+	thrown, err := parseEchoProbe("FAIL 2026-12-05T15:24:50.599Z TimedOut\nFAIL 2026-12-05T15:30:00.000Z EOF\nRESULT ok=10 fail=2\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (echoProbe{OK: 10, Fail: 2, Reset: 2}); thrown != want {
+		t.Fatalf("got %+v, want %+v", thrown, want)
+	}
+	if _, err := parseEchoProbe("FAIL 2026-12-06T01:00:01.234Z TimedOut late=x\nRESULT ok=1 fail=1\n"); err == nil {
+		t.Fatal("a malformed late= outcome must not be counted")
+	}
 	if _, err := parseEchoProbe("FAIL 2026-12-06T01:00:01.234Z TimedOut lost\n"); err == nil {
 		t.Fatal("a probe without its RESULT line did not finish")
 	}

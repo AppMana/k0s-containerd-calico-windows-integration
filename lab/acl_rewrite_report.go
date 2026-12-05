@@ -28,12 +28,15 @@ func parseEchoProbe(out string) (echoProbe, error) {
 		switch {
 		case len(f) >= 3 && f[0] == "FAIL":
 			p.Fail++
+			// Three fields: a socket error thrown by the read, write or
+			// connect (TimedOut there means TCP gave up retransmitting).
+			// Four: the read missed its 3 s deadline and the probe waited on.
 			switch {
-			case f[2] != "TimedOut":
+			case len(f) == 3:
 				p.Reset++
-			case len(f) == 4 && f[3] == "lost":
+			case len(f) == 4 && f[2] == "TimedOut" && f[3] == "lost":
 				p.Lost++
-			case len(f) == 4 && strings.HasPrefix(f[3], "late="):
+			case len(f) == 4 && f[2] == "TimedOut" && strings.HasPrefix(f[3], "late="):
 				ms, err := strconv.Atoi(strings.TrimPrefix(f[3], "late="))
 				if err != nil {
 					return p, fmt.Errorf("probe line %q: %w", line, err)

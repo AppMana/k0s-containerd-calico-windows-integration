@@ -241,11 +241,13 @@ done`)
 		out, errs := probe(echoProbeScript, seconds)
 		time.Sleep(5 * time.Second)
 		h, herr := harness(time.Duration(count)*interval+2*time.Minute, "-method", method, "-count", strconv.Itoa(count), "-interval", interval.String())
-		p, perr := parseEchoProbe(<-out)
+		probeOut := <-out
+		p, perr := parseEchoProbe(probeOut)
 		if e := <-errs; e != nil {
 			perr = e
 		}
 		t.Logf("== %s harness\n%s", method, h)
+		t.Logf("== %s probe\n%s", method, probeOut)
 		if herr != nil || perr != nil {
 			t.Errorf("%s: harness %v, probe %v", method, herr, perr)
 			continue
@@ -282,6 +284,7 @@ done`)
 			h, herr := harness(4*hold+2*time.Minute, "-method", "overlap-hold", "-from", from, "-placement", placement, "-hold", hold.String())
 			attempts, perr := <-out, <-errs
 			t.Logf("== overlap-hold from=%s placement=%s\n%s", from, placement, h)
+			t.Logf("== overlap-hold from=%s placement=%s probe\n%s", from, placement, attempts)
 			if herr != nil || perr != nil {
 				t.Errorf("overlap-hold %s %s: harness %v, probe %v", from, placement, herr, perr)
 				continue
