@@ -133,10 +133,15 @@ run_probes() {
   echo "$label failures: $failures"
 }
 
+# PHASE lines bound the phases for counting Felix's ACL writes afterwards.
+phase() { echo "PHASE $1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
+phase quiet
 run_probes quiet
 quiet_failures=$failures
+phase churn
 run_probes churn
 churn_failures=$failures
+phase end
 if ((quiet_failures != 0)); then
   echo "established connections failed without churn; the lab is not a valid baseline" >&2
   exit 1

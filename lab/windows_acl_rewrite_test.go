@@ -310,6 +310,49 @@ done`)
 	}
 }
 
+// productionIPCooldownSeconds is appmana-cluster-03's IPAMConfig
+// ipCooldownSeconds. The churn gate runs with it so released addresses stay in
+// cooldown and the IPAM step exercises their reclaim.
+const productionIPCooldownSeconds = 5
+
+func setProductionIPCooldown(t *testing.T, linux *client.Node, run func(*client.Node, ...string) []byte) {
+	t.Helper()
+	run(linux, "k0s", "kubectl", "patch", "ipamconfigs.crd.projectcalico.org", "default", "--type=merge",
+		"-p", fmt.Sprintf(`{"spec":{"ipCooldownSeconds":%d}}`, productionIPCooldownSeconds))
+}
+
+// reportFelixRuleApplies counts the ACL writes Windows Felix issued per
+// workload in the churn gate's quiet and churn phases.
+func reportFelixRuleApplies(t *testing.T, ctx context.Context, linux *client.Node, gateOut []byte, since time.Time) {
+	t.Helper()
+	lctx, done := context.WithTimeout(ctx, 2*time.Minute)
+	defer done()
+	logs, err := linux.Commands().Exec(lctx, "k0s", "kubectl", "-n", "kube-system", "logs", "ds/calico-node-windows", "-c", "felix",
+		"--since-time="+since.UTC().Format(time.RFC3339))
+	if err != nil {
+		t.Errorf("felix logs: %v", err)
+		return
+	}
+	counts, err := countFelixRuleApplies(string(gateOut), string(logs))
+	if err != nil {
+		t.Errorf("count Felix ACL writes: %v", err)
+		return
+	}
+	for _, phase := range []string{"quiet", "churn"} {
+		workloads := make([]string, 0, len(counts[phase]))
+		for w := range counts[phase] {
+			workloads = append(workloads, w)
+		}
+		sort.Strings(workloads)
+		for _, w := range workloads {
+			t.Logf("FELIX_ACL_WRITES phase=%s workload=%s writes=%d", phase, w, counts[phase][w])
+		}
+	}
+	if counts["churn"]["default/hc-windows"] == 0 {
+		t.Errorf("no Felix ACL write to hc-windows was captured in the churn phase; the count is not evidence")
+	}
+}
+
 // verifyChurnIPAMLeftovers runs after the churn gate: no churned pod may leave
 // an orphan allocation, and every address left in cooldown must be reclaimed,
 // by the next assignment on its block or by kube-controllers' cold-IP GC,
@@ -363,6 +406,9 @@ func verifyChurnIPAMLeftovers(t *testing.T, ctx context.Context, linux *client.N
 		if c.Metadata.Name == "default" {
 			leak = c.Status.RunningConfig.Controllers.Node.LeakGracePeriod
 		}
+	}
+	if cooldown != productionIPCooldownSeconds {
+		t.Errorf("lab ipCooldownSeconds is %d after the gate, want production's %d", cooldown, productionIPCooldownSeconds)
 	}
 	bound, err := ipamGCBound(cooldown, leak)
 	if err != nil {

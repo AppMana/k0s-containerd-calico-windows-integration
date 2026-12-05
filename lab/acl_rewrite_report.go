@@ -308,3 +308,53 @@ func ipamGCBound(cooldownSeconds int, leakGracePeriod string) (time.Duration, er
 	}
 	return time.Duration(cooldownSeconds)*time.Second + period, nil
 }
+
+// countFelixRuleApplies counts, per churn gate phase and workload, the HNS ACL
+// writes Windows Felix logs ("Applying endpoint rules", one per endpoint per
+// apply). Phases come from the gate's PHASE lines; Felix logs UTC on the lab's
+// Windows node.
+func countFelixRuleApplies(gate, felix string) (map[string]map[string]int, error) {
+	type phase struct {
+		name  string
+		start time.Time
+	}
+	var phases []phase
+	for _, line := range strings.Split(strings.ReplaceAll(gate, "\r", ""), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 3 && f[0] == "PHASE" {
+			at, err := time.Parse(overlapTimeLayout, f[2])
+			if err != nil {
+				return nil, fmt.Errorf("phase line %q: %w", line, err)
+			}
+			phases = append(phases, phase{f[1], at})
+		}
+	}
+	if len(phases) != 3 || phases[0].name != "quiet" || phases[1].name != "churn" || phases[2].name != "end" {
+		return nil, fmt.Errorf("churn gate did not mark its quiet, churn and end phases: %v", phases)
+	}
+	out := map[string]map[string]int{}
+	for _, line := range strings.Split(strings.ReplaceAll(felix, "\r", ""), "\n") {
+		if !strings.Contains(line, " Applying endpoint rules ") || len(line) < 23 {
+			continue
+		}
+		at, err := time.Parse("2006-01-02 15:04:05.000", line[:23])
+		if err != nil {
+			return nil, fmt.Errorf("felix line %q: %w", line, err)
+		}
+		_, rest, ok := strings.Cut(line, `WorkloadId:"`)
+		if !ok {
+			return nil, fmt.Errorf("felix line %q names no workload", line)
+		}
+		workload, _, _ := strings.Cut(rest, `"`)
+		for i := 0; i < 2; i++ {
+			if at.Before(phases[i].start) || !at.Before(phases[i+1].start) {
+				continue
+			}
+			if out[phases[i].name] == nil {
+				out[phases[i].name] = map[string]int{}
+			}
+			out[phases[i].name][workload]++
+		}
+	}
+	return out, nil
+}
