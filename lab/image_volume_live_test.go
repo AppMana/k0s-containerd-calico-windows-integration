@@ -1074,6 +1074,9 @@ func (l *imageVolumeLab) qualify() {
 	}
 	if l.cases["windows"] {
 		l.windowsCase()
+		if l.windowsSnap == "cimfs" {
+			l.reconfigureCase()
+		}
 	}
 	l.t.Log("IMAGE_VOLUME_WRITABLE_COMPLETE")
 }
