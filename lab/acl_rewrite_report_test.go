@@ -163,3 +163,68 @@ func TestFelixWritesAreClassifiedAsChangesReordersAndRepeats(t *testing.T) {
 		t.Fatal("a write without its debug rule lines cannot be classified")
 	}
 }
+
+func TestACLRewriteDefaultsCompareSetPolicyMembersAgainstTheFelixWrite(t *testing.T) {
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_METHODS", "")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_COUNT", "")
+	methods, count, err := aclRewriteMethods()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"v1-changed", "setpolicy-members/v2", "setpolicy-members/v1"}
+	if !reflect.DeepEqual(methods, want) || count != 400 {
+		t.Fatalf("methods %v count %d, want %v 400", methods, count, want)
+	}
+}
+
+func TestSetPolicyHoldFollowsItsMembersMethod(t *testing.T) {
+	for method, want := range map[string]string{
+		"setpolicy-members/v1": "setpolicy-hold/v1",
+		"setpolicy-members/v2": "setpolicy-hold/v2",
+		"v1-changed":           "",
+		"v2-update":            "",
+	} {
+		if got := setPolicyHoldFor(method); got != want {
+			t.Errorf("setPolicyHoldFor(%q) = %q, want %q", method, got, want)
+		}
+	}
+}
+
+func TestSetPolicyArgsDefaultToBothFamiliesAndTheLargestLiveRule(t *testing.T) {
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_FAMILIES", "")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "")
+	args, err := setPolicyArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"-set-families", "4,6", "-set-size", "17"}; !reflect.DeepEqual(args, want) {
+		t.Fatalf("args %v, want %v", args, want)
+	}
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_FAMILIES", "4")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "64")
+	if args, err = setPolicyArgs(); err != nil || !reflect.DeepEqual(args, []string{"-set-families", "4", "-set-size", "64"}) {
+		t.Fatalf("args %v %v", args, err)
+	}
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "0")
+	if _, err = setPolicyArgs(); err == nil {
+		t.Fatal("accepted a set size of 0")
+	}
+}
+
+func TestSetPolicyHoldControlNeedsMembershipEnforced(t *testing.T) {
+	good := map[string]reach{"old": {OK: 0, No: 50}, "overlap": {OK: 50, No: 0}, "new": {OK: 0, No: 50}}
+	if err := setPolicyHoldControl(good); err != nil {
+		t.Fatalf("enforced membership rejected: %v", err)
+	}
+	for name, r := range map[string]map[string]reach{
+		"peer allowed before it joined": {"old": {OK: 1, No: 49}, "overlap": {OK: 50}, "new": {No: 50}},
+		"peer denied while a member":    {"old": {No: 50}, "overlap": {OK: 49, No: 1}, "new": {No: 50}},
+		"peer allowed after it left":    {"old": {No: 50}, "overlap": {OK: 50}, "new": {OK: 1, No: 49}},
+		"no attempts while a member":    {"old": {No: 50}, "overlap": {}, "new": {No: 50}},
+		"no attempts before":            {"old": {}, "overlap": {OK: 50}, "new": {No: 50}},
+	} {
+		if err := setPolicyHoldControl(r); err == nil {
+			t.Errorf("%s: accepted %+v", name, r)
+		}
+	}
+}

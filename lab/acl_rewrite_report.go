@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -438,4 +439,39 @@ func classifyFelixWrites(gate, felix string) (map[string]map[string]writeClasses
 		out[phase][w.workload] = c
 	}
 	return out, nil
+}
+
+// setPolicyHoldFor is the hold method that checks a setpolicy-members
+// method's sets are enforced, or "" for other methods.
+func setPolicyHoldFor(method string) string {
+	if api, ok := strings.CutPrefix(method, "setpolicy-members/"); ok {
+		return "setpolicy-hold/" + api
+	}
+	return ""
+}
+
+// setPolicyArgs are the hns-acl-rewrite set flags. The default size, 17, is
+// the longest remote address list measured on a production Windows endpoint ACL.
+func setPolicyArgs() ([]string, error) {
+	families := os.Getenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_FAMILIES")
+	if families == "" {
+		families = "4,6"
+	}
+	size := os.Getenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE")
+	if size == "" {
+		size = "17"
+	}
+	if n, err := strconv.Atoi(size); err != nil || n < 1 {
+		return nil, fmt.Errorf("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE must be a positive integer")
+	}
+	return []string{"-set-families", families, "-set-size", size}, nil
+}
+
+// setPolicyHoldControl requires the varied peer to be denied before it joins
+// the set, allowed while a member and denied again once it leaves.
+func setPolicyHoldControl(r map[string]reach) error {
+	if r["old"].OK != 0 || r["old"].No == 0 || r["overlap"].OK == 0 || r["overlap"].No != 0 || r["new"].OK != 0 || r["new"].No == 0 {
+		return fmt.Errorf("set membership was not enforced (%+v)", r)
+	}
+	return nil
 }

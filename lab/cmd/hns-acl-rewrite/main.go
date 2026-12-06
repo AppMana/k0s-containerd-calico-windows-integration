@@ -19,7 +19,11 @@
 //	v2-add-remove      HCN Policy/Add of the whole new set in the other priority band, then Policy/Remove of the old set
 //	v2-additions-only  an addition is one HCN Policy/Add of a rule for the added peer only; a removal is
 //	                   v2-add-remove's Add of the whole new set, then Remove of the old set and its added rules
-//	set-member         ACLs reference an HCN SetPolicy on the network; only the set's membership alternates
+//	setpolicy-members/API  the varied rule names HNS IP sets (network SetPolicies) instead of addresses;
+//	                   only the sets' members alternate. API (v1 or v2) writes the set-referencing ACLs
+//	                   once; -set-families picks the IPv4 set, the IPv6 set or both, -set-size their size
+//	setpolicy-hold/API installs the sets without the peer, adds it, then removes it again, holding each
+//	                   phase for -hold, so a probe can see whether set membership is enforced
 //	overlap-hold       installs the -from transition's old set, Adds the new set -placement ahead of or behind
 //	                   it and holds both for -hold before the Remove, so a probe can see what the overlap allows
 //
@@ -45,20 +49,23 @@ import (
 
 const (
 	extraAddress = "192.0.2.1/32"
-	setID        = "6a7cd0de-4f37-4c4f-9d77-4a4c1bd51e57"
 	bandOffset   = 20000
+	// extraV6Member alternates in the IPv6 set alongside the varied IPv4 peer.
+	extraV6Member = "2001:db8:ac1::ffff"
 )
 
 func main() {
 	ip := flag.String("ip", "", "workload IPv4 address of the endpoint")
-	method := flag.String("method", "", "v1-same, v1-changed, v2-update, v2-add-remove, v2-additions-only, set-member or overlap-hold")
+	method := flag.String("method", "", "v1-same, v1-changed, v2-update, v2-add-remove, v2-additions-only, setpolicy-members/v1, setpolicy-members/v2, setpolicy-hold/v1, setpolicy-hold/v2 or overlap-hold")
 	count := flag.Int("count", 60, "rewrites to perform")
 	interval := flag.Duration("interval", 3*time.Second, "time between rewrites")
 	varyPort := flag.String("vary-port", "", "remote port of the outbound allow rule whose peer alternates")
 	varyAddress := flag.String("vary-address", "", "peer CIDR added to and removed from that rule")
 	from := flag.String("from", "removal", "overlap-hold: removal (old set allows the peer) or addition (new set allows it)")
 	placement := flag.String("placement", "ahead", "overlap-hold: the new set's band relative to the old set, ahead or behind")
-	hold := flag.Duration("hold", 15*time.Second, "overlap-hold: time spent in each phase")
+	hold := flag.Duration("hold", 15*time.Second, "overlap-hold and setpolicy-hold: time spent in each phase")
+	setFamilies := flag.String("set-families", "4,6", "setpolicy methods: IP families that get a set, 4, 6 or 4,6")
+	setSize := flag.Int("set-size", 17, "setpolicy methods: members of each set without the alternating one")
 	flag.Parse()
 
 	endpoint, err := findEndpoint(*ip)
@@ -89,7 +96,8 @@ func main() {
 	}
 	fmt.Printf("endpoint=%s network=%s method=%s acls=%d hcn_acls=%d varied=%s\n", endpoint.Id, network.Name, *method, len(acls), n, v)
 	// Leave the endpoint with the ACLs it started with, also on failure.
-	restore := func() {
+	var restore func()
+	restore = func() {
 		if err := v2Apply(endpoint.Id, hcn.RequestTypeUpdate, a); err != nil {
 			log.Printf("restore through HCN: %v", err)
 		}
@@ -102,19 +110,32 @@ func main() {
 		restore()
 		os.Exit(1)
 	}
-	defer restore()
+	defer func() { restore() }()
 
 	if *method == "overlap-hold" {
 		overlapHold(endpoint.Id, v, a, b, *from, *placement, *hold)
 		return
 	}
-	if *method == "set-member" {
-		if err := setMembers(network, []string{"192.0.2.2"}, hcn.RequestTypeAdd); err != nil {
-			fatal("create SetPolicy: ", err)
+	var sets *setProbe
+	if kind, api, ok := parseSetMethod(*method); ok {
+		f, err := parseFamilies(*setFamilies)
+		if err != nil {
+			fatal(err)
 		}
-		defer setMembers(network, nil, hcn.RequestTypeRemove)
-		if err := v2Apply(endpoint.Id, hcn.RequestTypeUpdate, settings(withRemote(acls, setID))); err != nil {
-			fatal("reference SetPolicy from ACL: ", err)
+		sets, err = installSets(network, endpoint.Id, acls, v, f, *setSize, api)
+		if err != nil {
+			fatal(err)
+		}
+		// The deferred restore puts back the endpoint's own ACLs, so they
+		// stop naming the sets, before the sets go.
+		prev := restore
+		restore = func() {
+			prev()
+			sets.remove()
+		}
+		if kind == "setpolicy-hold" {
+			setHold(sets, *hold)
+			return
 		}
 	}
 	bands := &bandState{endpoint: endpoint.Id}
@@ -151,14 +172,11 @@ func main() {
 			} else {
 				detail, err = bands.swap(target, v.leaked(addition))
 			}
-		case "set-member":
-			members := []string{"192.0.2.2"}
-			if addition {
-				members = append(members, "192.0.2.3")
-			}
-			err = setMembers(network, members, hcn.RequestTypeUpdate)
 		default:
-			fatal("unknown method ", *method)
+			if sets == nil {
+				fatal("unknown method ", *method)
+			}
+			err = sets.apply(hcn.RequestTypeUpdate, addition)
 		}
 		took := time.Since(start)
 		if err != nil {
@@ -400,13 +418,6 @@ func aclCount(id string) (int, error) {
 	return n, nil
 }
 
-// A single block rule on the set keeps the real allow rules in place.
-func withRemote(acls []hcsshim.ACLPolicy, set string) []hcsshim.ACLPolicy {
-	out := append([]hcsshim.ACLPolicy(nil), acls...)
-	return append(out, hcsshim.ACLPolicy{Type: hcsshim.ACL, Action: hcsshim.Block, Direction: hcsshim.Out,
-		RuleType: hcsshim.Switch, Priority: 100, RemoteAddresses: set, Protocols: "256"})
-}
-
 func v1Apply(id string, acls []hcsshim.ACLPolicy) error {
 	endpoint := &hcsshim.HNSEndpoint{Id: id}
 	policies := make([]*hcsshim.ACLPolicy, len(acls))
@@ -469,27 +480,6 @@ func v2Apply(id string, request hcn.RequestType, acls []hcn.AclPolicySetting) er
 	}
 	return hcn.ModifyEndpointSettings(id, &hcn.ModifyEndpointSettingRequest{
 		ResourceType: hcn.EndpointResourceTypePolicy, RequestType: request, Settings: body,
-	})
-}
-
-func setMembers(network *hcn.HostComputeNetwork, members []string, request hcn.RequestType) error {
-	settings, err := json.Marshal(hcn.SetPolicySetting{Id: setID, Name: "acl-rewrite-probe", Type: hcn.SetPolicyTypeIpSet, Values: strings.Join(members, ",")})
-	if err != nil {
-		return err
-	}
-	policy := hcn.PolicyNetworkRequest{Policies: []hcn.NetworkPolicy{{Type: hcn.SetPolicy, Settings: settings}}}
-	switch request {
-	case hcn.RequestTypeAdd:
-		return network.AddPolicy(policy)
-	case hcn.RequestTypeRemove:
-		return network.RemovePolicy(policy)
-	}
-	body, err := json.Marshal(policy)
-	if err != nil {
-		return err
-	}
-	return network.ModifyNetworkSettings(&hcn.ModifyNetworkSettingRequest{
-		ResourceType: hcn.NetworkResourceTypePolicy, RequestType: request, Settings: body,
 	})
 }
 

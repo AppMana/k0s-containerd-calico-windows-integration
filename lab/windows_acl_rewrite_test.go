@@ -23,7 +23,7 @@ const aclChurnGate = "windows-acl-churn.sh"
 
 const aclRewriteBinary = `C:\LabQualification\hns-acl-rewrite.exe`
 
-// aclRewriteBudget covers four methods of 400 rewrites 3 s apart, the quiet
+// aclRewriteBudget covers three methods of 400 rewrites 3 s apart, the set holds, the quiet
 // baseline and the four overlap holds.
 const aclRewriteBudget = 100 * time.Minute
 
@@ -148,7 +148,9 @@ func installACLRewriteBinary(t *testing.T, ctx context.Context, windows *client.
 }
 
 func aclRewriteMethods() ([]string, int, error) {
-	methods := []string{"v1-changed", "v2-update", "v2-add-remove", "v2-additions-only"}
+	// v1-changed is what Felix sends on a peer change; the setpolicy methods
+	// keep the peers in HNS IP sets that the ACLs name, written through each API.
+	methods := []string{"v1-changed", "setpolicy-members/v2", "setpolicy-members/v1"}
 	if m := os.Getenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_METHODS"); m != "" {
 		methods = strings.Split(m, ",")
 	}
@@ -166,6 +168,10 @@ func aclRewriteMethods() ([]string, int, error) {
 func compareACLRewrites(t *testing.T, ctx context.Context, windows, linux *client.Node, run func(*client.Node, ...string) []byte) {
 	t.Helper()
 	methods, count, err := aclRewriteMethods()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setArgs, err := setPolicyArgs()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +246,11 @@ done`)
 		seconds := int((time.Duration(count)*interval)/time.Second) + 20
 		out, errs := probe(echoProbeScript, seconds)
 		time.Sleep(5 * time.Second)
-		h, herr := harness(time.Duration(count)*interval+2*time.Minute, "-method", method, "-count", strconv.Itoa(count), "-interval", interval.String())
+		args := []string{"-method", method, "-count", strconv.Itoa(count), "-interval", interval.String()}
+		if setPolicyHoldFor(method) != "" {
+			args = append(args, setArgs...)
+		}
+		h, herr := harness(time.Duration(count)*interval+2*time.Minute, args...)
 		probeOut := <-out
 		p, perr := parseEchoProbe(probeOut)
 		if e := <-errs; e != nil {
@@ -271,6 +281,37 @@ done`)
 				placement, w.N, w.Min, w.Median, w.Max, strings.Join(w.Leaked, "+"))
 		}
 		report = append(report, line)
+	}
+
+	// The set methods count only if the sets enforce membership: the peer is
+	// denied before it joins, allowed while a member and denied once it leaves.
+	const setHold = 15 * time.Second
+	for _, method := range methods {
+		hold := setPolicyHoldFor(method)
+		if hold == "" {
+			continue
+		}
+		seconds := int((4*setHold)/time.Second) + 20
+		out, errs := probe(connectProbeScript, seconds)
+		time.Sleep(3 * time.Second)
+		h, herr := harness(4*setHold+2*time.Minute, append([]string{"-method", hold, "-hold", setHold.String()}, setArgs...)...)
+		attempts, perr := <-out, <-errs
+		t.Logf("== %s\n%s", hold, h)
+		t.Logf("== %s probe\n%s", hold, attempts)
+		if herr != nil || perr != nil {
+			t.Errorf("%s: harness %v, probe %v", hold, herr, perr)
+			continue
+		}
+		r, err := classifyOverlap(h, attempts, 200*time.Millisecond)
+		if err == nil {
+			err = setPolicyHoldControl(r)
+		}
+		if err != nil {
+			t.Errorf("%s: %v", hold, err)
+			continue
+		}
+		report = append(report, fmt.Sprintf("%s without=%d/%d with=%d/%d without_again=%d/%d (ok/attempts)",
+			hold, r["old"].OK, r["old"].OK+r["old"].No, r["overlap"].OK, r["overlap"].OK+r["overlap"].No, r["new"].OK, r["new"].OK+r["new"].No))
 	}
 
 	// What a make-before-break overlap allows: hold both sets installed and
