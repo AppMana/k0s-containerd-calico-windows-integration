@@ -3,7 +3,7 @@
 	url = https://github.com/AppMana/forks-calico-windows-ipv6.git
 [submodule "sources/containerd"]
 	path = sources/containerd
-	url = https://github.com/AppMana/containerd.git
+	url = https://github.com/AppMana/forks-containerd.git
 [submodule "sources/labcontainers"]
 	path = sources/labcontainers
 	url = https://github.com/AppMana/labcontainers.git
