@@ -127,3 +127,11 @@ func TestWindowsGateDiagnosticsReadTheNode(t *testing.T) {
 		}
 	}
 }
+
+func TestVHDXSetupFlushesTheBaseBeforeTheGate(t *testing.T) {
+	s := imageVolumeVHDXSetup
+	detach, flush := strings.Index(s, `"detach vdisk"`), strings.Index(s, "Write-VolumeCache -DriveLetter C")
+	if detach < 0 || flush < detach || !strings.Contains(s[flush:], "IV_BASE_FLUSH_US") {
+		t.Fatal("the vhdx setup does not flush C: after detaching the base and report how long it took")
+	}
+}

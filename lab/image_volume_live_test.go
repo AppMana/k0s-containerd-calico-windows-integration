@@ -861,6 +861,10 @@ Set-ItemProperty "$root\base.vhdx" -Name IsReadOnly -Value $true
 $w.Stop()
 "IV_BASE_BUILD_US=$(Us $w)"
 "IV_BASE_VHDX_BYTES=$((Get-Item $root\base.vhdx).Length)"
+$w=[Diagnostics.Stopwatch]::StartNew()
+Write-VolumeCache -DriveLetter C
+$w.Stop()
+"IV_BASE_FLUSH_US=$(Us $w)"
 `
 
 // One pod's volume: create the child, attach it and mount it at C:\scratch.
