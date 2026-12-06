@@ -353,6 +353,15 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline, servic
 			calicoOut, calicoErr := linux.Commands().Exec(calicoCtx, "k0s", "kubectl", "logs", "-n", "kube-system", "daemonset/calico-node-windows", "-c", "node", "--tail=150")
 			calicoDone()
 			t.Logf("Calico Windows node diagnostics: %s (%v)", calicoOut, calicoErr)
+			birdCtx, birdDone := context.WithTimeout(context.Background(), 20*time.Second)
+			birdOut, birdErr := linux.Commands().Exec(birdCtx, "sh", "-c", "ls -l /var/run/calico/ /var/lib/calico/; k0s kubectl exec -n kube-system daemonset/calico-node -c calico-node -- birdcl -s /var/run/calico/bird.ctl show protocols all")
+			birdDone()
+			t.Logf("Linux BIRD protocols: %s (%v)", birdOut, birdErr)
+			bgpCtx, bgpDone := context.WithTimeout(context.Background(), 30*time.Second)
+			bgpOut, bgpErr := windows.Commands().Exec(bgpCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+				`Get-Service RemoteAccess | Format-List *; try { Get-BgpPeer | Format-List * } catch { "Get-BgpPeer: $_" }; Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Service Control Manager'} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'RemoteAccess|Routing and Remote Access' } | Format-List TimeCreated, Id, LevelDisplayName, Message`)
+			bgpDone()
+			t.Logf("Windows RRAS and BGP: %s (%v)", bgpOut, bgpErr)
 			// Use serial control: diagnostics must remain available when the
 			// dataplane or Windows kubelet connectivity is broken.
 			dctx, done = context.WithTimeout(context.Background(), 30*time.Second)
