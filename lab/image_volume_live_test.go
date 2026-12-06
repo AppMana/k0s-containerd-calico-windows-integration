@@ -36,7 +36,7 @@ func TestLiveImageVolumeWritable(t *testing.T) {
 	if _, err := readImageVolumeCases(os.Getenv, snap); err != nil {
 		t.Fatal(err)
 	}
-	qualifyK0sWindowsNetworkModeWith(t, false, false, false, true)
+	qualifyK0sWindowsNetworkModeWith(t, false, false, "", true)
 }
 
 // readImageVolumeCases selects the qualification's cases. windows stands for

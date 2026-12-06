@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -80,9 +81,24 @@ func TestStockBGPSelectionUsesStockBytesAndSeparateOwner(t *testing.T) {
 	if err := cap.VerifyDeclarativeManifests(data); err != nil {
 		t.Fatal(err)
 	}
-	var list struct{ Items []json.RawMessage }
-	if err := json.Unmarshal(data, &list); err != nil || len(list.Items) != 3 {
+	// Stock k0s lacks the Windows config, IPAM config, Windows DaemonSet and
+	// the events/create grant Windows calico-node needs to post Node Events.
+	var list struct {
+		Items []struct {
+			Kind     string
+			Metadata struct{ Name string }
+		}
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
 		t.Fatal("invalid native resource list", err)
+	}
+	var owned []string
+	for _, item := range list.Items {
+		owned = append(owned, item.Kind+"/"+item.Metadata.Name)
+	}
+	if want := []string{"ConfigMap/calico-windows-config-actual", "IPAMConfig/default", "DaemonSet/calico-node-windows",
+		"ClusterRole/calico-node-windows-events", "ClusterRoleBinding/calico-node-windows-events"}; !reflect.DeepEqual(owned, want) {
+		t.Fatalf("stock BGP owns %v, want %v", owned, want)
 	}
 	if !strings.Contains(string(data), qualificationCalicoWindowsDigest) {
 		t.Fatal("manifest lost candidate image")

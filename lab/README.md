@@ -107,6 +107,16 @@ This is an IPv4 scenario, not the complete dual-stack or storage matrix.
 An opted-out test is a skip, not qualification evidence. Investigation history
 and run results belong in commit messages.
 
+### Windows ACL churn and HNS ACL rewrites
+
+`TestLiveWindowsACLChurn` (`LABCONTAINERS_WINDOWS_ACL_CHURN=1`) holds established connections from `hc-windows` while pods in a policy-selected namespace start and stop, and fails if any round trip breaks. Afterwards it requires that the churn left no orphan IPAM allocation (neither a handle nor `releasedAt`) and that every address left in cooldown is reclaimed, by the next assignment on its block or by kube-controllers' cold-IP GC, within `ipCooldownSeconds` plus the kube-controllers IPAM sync period.
+
+`TestLiveWindowsACLRewriteComparison` (`LABCONTAINERS_WINDOWS_ACL_REWRITE=1`) measures how each way of rewriting one endpoint's HNS ACLs disturbs an established flow. Build the harness with `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOWORK=off go build -o hns-acl-rewrite.exe ./cmd/hns-acl-rewrite` and set `LABCONTAINERS_WINDOWS_ACL_REWRITE_BINARY` and `LABCONTAINERS_WINDOWS_ACL_REWRITE_SHA256`. A policy allows `hc-windows` to reach one peer on TCP 9002 by address; every rewrite adds `hc-linux` to that rule or removes it again. Each method (`v1-changed`, `v2-update`, `v2-add-remove`, `v2-additions-only`; override with `LABCONTAINERS_WINDOWS_ACL_REWRITE_METHODS`) runs 400 rewrites 3 s apart (`LABCONTAINERS_WINDOWS_ACL_REWRITE_COUNT`) under a persistent echo probe that separates late replies, lost flows and broken connections. For the Add/Remove methods the report gives, per removal, which peer stayed allowed and for how long both rule sets were installed. Four overlap holds then keep both sets installed for 15 s, with the new set ahead of and behind the old one, and count new connections to the peer in each phase.
+
+```sh
+LABCONTAINERS_WINDOWS_ACL_REWRITE=1 GOWORK=off go test -v -count=1 -run '^TestLiveWindowsACLRewriteComparison$' -timeout=150m .
+```
+
 ### Windows destination Service egress
 
 With the pinned mixed-OS VyOS fixture inputs configured, run the focused gate from this directory:
