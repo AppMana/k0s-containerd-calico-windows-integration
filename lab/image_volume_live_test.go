@@ -625,7 +625,7 @@ func (l *imageVolumeLab) linuxMeasured(op func() map[string]string) imageVolumeR
 
 func (l *imageVolumeLab) windowsMeasured(op func() map[string]string) imageVolumeResult {
 	t := l.t
-	quiesce := l.quiesced(l.ps(imageVolumeQuiesce.Bound+time.Minute, imageVolumeQuiesce.windowsScript(imageVolumeWindowsWrittenCounter)))
+	quiesce := l.quiesced(l.ps(imageVolumeQuiesce.Bound+quiesceFileScanSeconds*time.Second+2*time.Minute, imageVolumeQuiesce.windowsScript(imageVolumeWindowsWrittenCounter)))
 	before := l.ps(time.Minute, imageVolumeWindowsSample)
 	m := op()
 	sync := l.ps(5*time.Minute, imageVolumeWindowsSync)

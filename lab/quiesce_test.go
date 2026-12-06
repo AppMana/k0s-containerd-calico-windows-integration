@@ -13,8 +13,9 @@ func TestQuiesceGateWaitsForAQuietWindow(t *testing.T) {
 		t.Skip("pwsh not installed")
 	}
 	g := quiesceGate{ThresholdBytesPerSecond: 1000000, Hold: 300 * time.Millisecond, Bound: 5 * time.Second, Interval: 50 * time.Millisecond}
+	d := quiesceDiagnostics{Processes: `@()`, Files: `@()`, Defender: `'n/a'`}
 	loudThenQuiet := `$script:n++; if($script:n -le 4){ [long]$script:n * 1000000000000 } else { [long]4000000000000 }`
-	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScript(loudThenQuiet)).CombinedOutput()
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScriptWith(loudThenQuiet, d)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s %v", out, err)
 	}
@@ -26,7 +27,7 @@ func TestQuiesceGateWaitsForAQuietWindow(t *testing.T) {
 		t.Fatalf("waited %dus: %v", us, err)
 	}
 	g.Bound = 400 * time.Millisecond
-	out, err = exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScript(`$script:n++; [long]$script:n * 1000000000000`)).CombinedOutput()
+	out, err = exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScriptWith(`$script:n++; [long]$script:n * 1000000000000`, d)).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s %v", out, err)
 	}
@@ -64,5 +65,65 @@ func TestMeasuredCasesUseTheProductionGate(t *testing.T) {
 	}
 	if !strings.Contains(g.windowsScript(imageVolumeWindowsWrittenCounter), "DiskWriteBytesPersec") || !strings.Contains(g.linuxScript(imageVolumeLinuxWrittenCounter), "virtio-lc-k0s-state") {
 		t.Fatal("gate does not read the measured disk")
+	}
+}
+
+func TestQuiesceGateNamesTheWritersWhenTheNodeNeverGoesQuiet(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	g := quiesceGate{ThresholdBytesPerSecond: 1000000, Hold: 300 * time.Millisecond, Bound: 1500 * time.Millisecond, Interval: 50 * time.Millisecond}
+	d := quiesceDiagnostics{
+		Processes: `$script:p++; @([pscustomobject]@{Name='felix'; IDProcess=42; IOWriteBytesPersec=[long]$script:p*100000000}, [pscustomobject]@{Name='idle'; IDProcess=7; IOWriteBytesPersec=[long]5})`,
+		Files:     `@([pscustomobject]@{FullName='C:\var\log\calico\felix.log'; Length=[long]123456; LastWriteTimeUtc=[datetime]'2026-12-06T00:49:00Z'})`,
+		Defender:  `'RealTimeProtectionEnabled=True'`,
+	}
+	run := func(counter string) map[string]string {
+		t.Helper()
+		out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScriptWith(counter, d)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v", out, err)
+		}
+		m, err := parseImageVolumeMeasurements(string(out))
+		if err != nil {
+			t.Fatalf("%s %v", out, err)
+		}
+		return m
+	}
+	m := run(`$script:n++; [long]$script:n * 1000000000000`)
+	if m["IV_QUIESCE_OK"] != "0" {
+		t.Fatalf("never-quiet node passed: %v", m)
+	}
+	writers := m["IV_QUIESCE_WRITERS"]
+	if !strings.HasPrefix(writers, "felix:42:") || strings.Contains(writers, "idle") {
+		t.Fatalf("writers over the last hold window: %q", writers)
+	}
+	if span := m["IV_QUIESCE_WRITERS_SPAN_US"]; span == "" || span == "0" {
+		t.Fatalf("writer sample span: %q", span)
+	}
+	if m["IV_QUIESCE_FILES"] != `C:\var\log\calico\felix.log|123456|2026-12-06T00:49:00.0000000Z` {
+		t.Fatalf("recently written files: %q", m["IV_QUIESCE_FILES"])
+	}
+	if m["IV_QUIESCE_DEFENDER"] != "RealTimeProtectionEnabled=True" {
+		t.Fatalf("defender: %q", m["IV_QUIESCE_DEFENDER"])
+	}
+	m = run(`[long]5`)
+	if m["IV_QUIESCE_OK"] != "1" {
+		t.Fatalf("quiet node failed: %v", m)
+	}
+	for _, k := range []string{"IV_QUIESCE_WRITERS", "IV_QUIESCE_FILES", "IV_QUIESCE_DEFENDER"} {
+		if _, ok := m[k]; ok {
+			t.Fatalf("%s on a quiet node: %v", k, m)
+		}
+	}
+}
+
+func TestWindowsGateDiagnosticsReadTheNode(t *testing.T) {
+	s := imageVolumeQuiesce.windowsScript(imageVolumeWindowsWrittenCounter)
+	for _, want := range []string{"Win32_PerfRawData_PerfProc_Process", "IOWriteBytesPersec", `C:\var`, `C:\ProgramData`, `C:\Windows\Temp`, "Get-MpComputerStatus", "RealTimeProtectionEnabled"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("gate script does not read %s", want)
+		}
 	}
 }
