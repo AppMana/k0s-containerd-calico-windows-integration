@@ -11,12 +11,12 @@ import (
 	"unicode/utf16"
 )
 
-// A run started with LABCONTAINERS_WINDOWS_SNAPSHOTTER=cimfs carries cimfs to
+// A run started with LABCONTAINERS_WINDOWS_SNAPSHOTTER=vhdx carries vhdx to
 // every image import, readiness check and runtime configuration; the default
 // stays windows.
 func TestWindowsSnapshotterReachesEverySite(t *testing.T) {
 	base := []byte("version = 3\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'windows'\n  differ = 'windows'\n")
-	for _, s := range []windowsSnapshotter{"windows", "cimfs"} {
+	for _, s := range []windowsSnapshotter{"windows", "vhdx"} {
 		want := string(s)
 		if got := qualificationRuntimeImages(s); got.Snapshotter != want {
 			t.Errorf("%s: qualification images use %q", s, got.Snapshotter)
@@ -32,11 +32,11 @@ func TestWindowsSnapshotterReachesEverySite(t *testing.T) {
 		if !strings.Contains(config, "snapshotter = '"+want+"'\n  differ = '"+want+"'") {
 			t.Errorf("%s: upgrade transfer unpack config\n%s", s, config)
 		}
-		if s == "cimfs" && !strings.Contains(config, "[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'") {
-			t.Errorf("cimfs: upgrade CRI image snapshotter\n%s", config)
+		if s == "vhdx" && !strings.Contains(config, "[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'vhdx'") {
+			t.Errorf("vhdx: upgrade CRI image snapshotter\n%s", config)
 		}
-		if s == "cimfs" && !strings.Contains(config, "[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']") {
-			t.Errorf("cimfs: the CRI unpack differs do not include cimfs\n%s", config)
+		if s == "vhdx" && !strings.Contains(config, "[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'vhdx']") {
+			t.Errorf("vhdx: the CRI unpack differs do not include vhdx\n%s", config)
 		}
 		if got := retainedRuntimeImages(`C:\stage`, s); got.Snapshotter != want {
 			t.Errorf("%s: retained baseline images use %q", s, got.Snapshotter)
@@ -82,10 +82,10 @@ func decodeEncodedCommand(t *testing.T, encoded string) string {
 	return string(utf16.Decode(units))
 }
 
-func TestCimfsConfigExtendsAnExistingDiffServiceList(t *testing.T) {
+func TestVHDXConfigExtendsAnExistingDiffServiceList(t *testing.T) {
 	base := "version = 3\n\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow']\n"
-	got := string(windowsSnapshotter("cimfs").runtimeConfig([]byte(base)))
-	if strings.Count(got, "diff-service") != 1 || !strings.Contains(got, "default = ['windows', 'windows-lcow', 'cimfs']") {
+	got := string(windowsSnapshotter("vhdx").runtimeConfig([]byte(base)))
+	if strings.Count(got, "diff-service") != 1 || !strings.Contains(got, "default = ['windows', 'windows-lcow', 'vhdx']") {
 		t.Fatalf("%s", got)
 	}
 }

@@ -350,11 +350,11 @@ func TestImageVolumeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(c, "linux", "windows-image-volume", "vhdx", "refs")
-	if c, err = readImageVolumeCases(get("windows"), "cimfs"); err != nil {
+	if c, err = readImageVolumeCases(get("windows"), "vhdx"); err != nil {
 		t.Fatal(err)
 	}
 	want(c, "windows-image-volume", "vhdx", "refs", "hostprocess", "reconfigure")
-	if c, err = readImageVolumeCases(get("hostprocess,reconfigure,vhdx,refs"), "cimfs"); err != nil {
+	if c, err = readImageVolumeCases(get("hostprocess,reconfigure,vhdx,refs"), "vhdx"); err != nil {
 		t.Fatal(err)
 	}
 	want(c, "vhdx", "refs", "hostprocess", "reconfigure")
@@ -376,7 +376,7 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	}
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
-		"image": imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "cimfs"),
+		"image": imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "vhdx"),
 		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-attach": imageVolumeVHDXAttach,
 		"vhdx-detach": imageVolumeVHDXDetach, "vhdx-cleanup": imageVolumeVHDXCleanup,
 		"refs-setup": fmt.Sprintf(imageVolumeRefsSetup, imageVolumeLargeMiB), "refs-attach": imageVolumeRefsAttach,
@@ -422,18 +422,18 @@ func TestWindowsSnapshotterBackend(t *testing.T) {
 	if err != nil || s != "windows" || string(s.runtimeConfig(config)) != string(config) {
 		t.Fatalf("default: %q %v", s, err)
 	}
-	s, err = readWindowsSnapshotter(env("cimfs"))
-	if err != nil || s != "cimfs" {
-		t.Fatalf("cimfs: %q %v", s, err)
+	s, err = readWindowsSnapshotter(env("vhdx"))
+	if err != nil || s != "vhdx" {
+		t.Fatalf("vhdx: %q %v", s, err)
 	}
-	want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'cimfs'\n  differ = 'cimfs'\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'\n\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']\n"
+	want := "version = 3\n\n[plugins.'io.containerd.cri.v1.images'.pinned_images]\n  sandbox = 'p'\n\n[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]\n  platform = 'windows/amd64'\n  snapshotter = 'vhdx'\n  differ = 'vhdx'\n\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'vhdx'\n\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'vhdx']\n"
 	if got := string(s.runtimeConfig(config)); got != want {
 		t.Fatalf("config\n%s\nwant\n%s", got, want)
 	}
 	if _, err := readWindowsSnapshotter(env("blockcim")); err == nil {
 		t.Fatal("blockcim accepted")
 	}
-	for _, out := range []string{"mount -t windows-layer C:\\s\\1 -o rw", "mount -t CimFS C:\\s\\2 -o rw,layerCimPath=x"} {
+	for _, out := range []string{"mount -t windows-layer C:\\s\\1 -o rw", "mount -t vhdx C:\\s\\2 -o rw"} {
 		if m := windowsSnapshotSource.FindStringSubmatch(out); m == nil || !strings.HasPrefix(m[1], `C:\s\`) {
 			t.Fatalf("no source in %q", out)
 		}

@@ -19,8 +19,8 @@ func TestPowerShellInvocationQuotesEveryArgument(t *testing.T) {
 }
 
 func TestImageVolumeWindowsImageScriptRunsTheCtrSubcommand(t *testing.T) {
-	script := imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "cimfs")
-	if want := `& 'C:\LabQualification\k0s.exe' 'ctr' --namespace k8s.io images import --local --snapshotter cimfs $archive`; !strings.Contains(script, want) {
+	script := imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "vhdx")
+	if want := `& 'C:\LabQualification\k0s.exe' 'ctr' --namespace k8s.io images import --local --snapshotter vhdx $archive`; !strings.Contains(script, want) {
 		t.Fatalf("script does not run %q:\n%s", want, script)
 	}
 }
@@ -112,8 +112,8 @@ func TestHostProcessHeartbeat(t *testing.T) {
 }
 
 func TestHostProcessImageScriptReportsTheImportedDigest(t *testing.T) {
-	script := hostProcessImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "cimfs")
-	for _, want := range []string{`images import --local --snapshotter cimfs $archive`, `-eq '` + hostProcessImage + `'`, `"IV_HP_IMAGE_DIGEST=`} {
+	script := hostProcessImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "vhdx")
+	for _, want := range []string{`images import --local --snapshotter vhdx $archive`, `-eq '` + hostProcessImage + `'`, `"IV_HP_IMAGE_DIGEST=`} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("missing %q in\n%s", want, script)
 		}
@@ -135,8 +135,8 @@ func TestHostProcessScriptsParse(t *testing.T) {
 	ctr := []string{`C:\LabQualification\k0s.exe`, "ctr"}
 	scripts := map[string]string{
 		"node":      hostProcessNodeScript,
-		"image":     hostProcessImageScript(ctr, "cimfs"),
-		"inventory": hostProcessInventoryScript(ctr, "cimfs"),
+		"image":     hostProcessImageScript(ctr, "vhdx"),
+		"inventory": hostProcessInventoryScript(ctr, "vhdx"),
 		"events":    hostProcessEventsScript("2026-12-04T00:00:00.0000000Z"),
 		"cri":       hostProcessCRIObjectsScript(ctr, []string{"hp-b-1-0", "hp-b-1-1"}),
 		"dumps":     hostProcessDumpScript("2026-12-04T00:00:00.0000000Z"),

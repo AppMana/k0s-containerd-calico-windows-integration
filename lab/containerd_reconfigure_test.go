@@ -10,9 +10,9 @@ import (
 )
 
 func TestReconfigureArgsRunTheTransactionUnderWindowsPowerShell(t *testing.T) {
-	got := reconfigureArgs("cimfs", reconfigureConfigPath, true)
+	got := reconfigureArgs("vhdx", reconfigureConfigPath, true)
 	want := []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", `C:\LabQualification\reconfigure-transaction.ps1`,
-		"-Mode", "Reconfigure", "-Snapshotter", "cimfs", "-ConfigPath", `C:\LabQualification\runtime.toml`, "-Inspect"}
+		"-Mode", "Reconfigure", "-Snapshotter", "vhdx", "-ConfigPath", `C:\LabQualification\runtime.toml`, "-Inspect"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("%q", got)
 	}
@@ -26,7 +26,7 @@ func TestReconfigureArgsRunTheTransactionUnderWindowsPowerShell(t *testing.T) {
 
 func TestPluginOK(t *testing.T) {
 	out := "TYPE                                   ID                       PLATFORMS      STATUS\r\n" +
-		"io.containerd.snapshotter.v1           cimfs                    windows/amd64  ok\r\n" +
+		"io.containerd.snapshotter.v1           vhdx                     windows/amd64  ok\r\n" +
 		"io.containerd.snapshotter.v1           windows                  windows/amd64  ok\r\n" +
 		"io.containerd.cri.v1                   images                   -              ok\r\n" +
 		"io.containerd.grpc.v1                  cri                      -              skip\r\n"
@@ -34,7 +34,7 @@ func TestPluginOK(t *testing.T) {
 		typ, id string
 		ok      bool
 	}{
-		{"io.containerd.snapshotter.v1", "cimfs", true},
+		{"io.containerd.snapshotter.v1", "vhdx", true},
 		{"io.containerd.cri.v1", "images", true},
 		{"io.containerd.grpc.v1", "cri", false},
 		{"io.containerd.snapshotter.v1", "btrfs", false},
@@ -77,7 +77,7 @@ func TestReconfigureCopyScriptBreaksEverySnapshotterValue(t *testing.T) {
 	}
 	dir := t.TempDir()
 	src := filepath.Join(dir, "runtime.toml")
-	if err := os.WriteFile(src, []byte("[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'cimfs'\n[[x]]\n  snapshotter = 'windows'\n"), 0600); err != nil {
+	if err := os.WriteFile(src, []byte("[plugins.'io.containerd.cri.v1.images']\n  snapshotter = 'vhdx'\n[[x]]\n  snapshotter = 'windows'\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	script := strings.NewReplacer(reconfigureConfigPath, src, `C:\LabQualification\runtime-copy.toml`, filepath.Join(dir, "copy.toml")).Replace(reconfigureCopyScript)
@@ -97,8 +97,8 @@ func TestReconfigureOutputs(t *testing.T) {
 	if got := reconfigureResult("UNCHANGED\r\n"); got == "CHANGED" {
 		t.Fatal("UNCHANGED read as CHANGED")
 	}
-	in, err := parseReconfigureInspection(`{"config":"C:\\LabQualification\\runtime.toml","target":"windows","onTarget":false,"snapshotter":"cimfs","unpackSnapshotter":"cimfs","unpackDiffer":"cimfs"}` + "\r\n")
-	if err != nil || in.OnTarget || !in.selects("cimfs") || in.selects("windows") || in.Config != reconfigureConfigPath || in.Target != "windows" {
+	in, err := parseReconfigureInspection(`{"config":"C:\\LabQualification\\runtime.toml","target":"windows","onTarget":false,"snapshotter":"vhdx","unpackSnapshotter":"vhdx","unpackDiffer":"vhdx"}` + "\r\n")
+	if err != nil || in.OnTarget || !in.selects("vhdx") || in.selects("windows") || in.Config != reconfigureConfigPath || in.Target != "windows" {
 		t.Fatalf("%+v %v", in, err)
 	}
 }
