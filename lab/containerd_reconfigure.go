@@ -88,7 +88,7 @@ Start-Service k0sworker
 // transaction must refuse, since the runtime does not serve it.
 const reconfigureCopyScript = `$ErrorActionPreference='Stop'
 $copy='C:\LabQualification\runtime-copy.toml'
-[IO.File]::WriteAllText($copy, ([IO.File]::ReadAllText('` + reconfigureConfigPath + `') -replace "snapshotter = '(windows|cimfs)'", "snapshotter = 'bogus'"), [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($copy, ([IO.File]::ReadAllText('` + reconfigureConfigPath + `') -replace "snapshotter = '(windows|vhdx)'", "snapshotter = 'bogus'"), [Text.UTF8Encoding]::new($false))
 "IV_RC_COPY=$copy"
 `
 

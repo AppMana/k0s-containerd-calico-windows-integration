@@ -143,7 +143,7 @@ func (l *imageVolumeLab) hostProcessCycle(p *hostProcessPhase, n int, hostname s
 	p.sandboxMS = append(p.sandboxMS, time.Since(w).Milliseconds())
 }
 
-// hostProcessCase is the CimFS HostProcess go/no-go: 200 serial cycles and
+// hostProcessCase is the vhdx HostProcess go/no-go: 200 serial cycles and
 // 100 cycles of 4 parallel pods on the Windows node, under a heartbeat, with
 // the node inventory, crash evidence and containerd log checked afterwards.
 func (l *imageVolumeLab) hostProcessCase() {
@@ -152,19 +152,6 @@ func (l *imageVolumeLab) hostProcessCase() {
 	l.report("windows", "hostprocess/"+string(l.windowsSnap), "node", imageVolumeResult{}, node)
 	if node["IV_HP_REFS_START"] != "1" || node["IV_HP_REFS"] != "Running" {
 		t.Fatalf("ReFS is not loaded at boot: start=%s state=%s", node["IV_HP_REFS_START"], node["IV_HP_REFS"])
-	}
-	probePath := os.Getenv("LABCONTAINERS_CIMFS_MOUNT_PROBE")
-	if probePath == "" {
-		t.Fatal("set LABCONTAINERS_CIMFS_MOUNT_PROBE to the worker playbook's cimfs_mount_probe.ps1")
-	}
-	probe, err := os.ReadFile(probePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pr := l.exec(l.windows, 2*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", string(probe))
-	t.Logf("HOSTPROCESS_CIMFS_PROBE exit=%d %s %s", pr.ExitCode, strings.TrimSpace(string(pr.Stdout)), strings.TrimSpace(string(pr.Stderr)))
-	if pr.ExitCode != 0 || !strings.Contains(string(pr.Stdout), "CIMFS_MOUNT_OK") {
-		t.Fatal("CimFS does not mount a probe CIM")
 	}
 	imported := l.ps(30*time.Minute, hostProcessImageScript(l.windowsCtr, l.windowsSnap))
 	l.report("windows", "hostprocess/"+string(l.windowsSnap), "image", imageVolumeResult{}, imported)

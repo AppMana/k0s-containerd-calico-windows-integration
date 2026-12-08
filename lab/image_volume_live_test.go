@@ -41,7 +41,7 @@ func TestLiveImageVolumeWritable(t *testing.T) {
 
 // readImageVolumeCases selects the qualification's cases. windows stands for
 // every Windows case the snapshotter supports; hostprocess and reconfigure
-// need cimfs.
+// need vhdx.
 func readImageVolumeCases(getenv func(string) string, snapshotter windowsSnapshotter) (map[string]bool, error) {
 	cases := map[string]bool{}
 	for _, c := range strings.Split(getenv("LABCONTAINERS_IMAGE_VOLUME_CASES"), ",") {
@@ -49,15 +49,15 @@ func readImageVolumeCases(getenv func(string) string, snapshotter windowsSnapsho
 		case "linux", "windows-image-volume", "vhdx", "refs":
 			cases[c] = true
 		case "hostprocess", "reconfigure":
-			if snapshotter != "cimfs" {
-				return nil, fmt.Errorf("the %s case needs LABCONTAINERS_WINDOWS_SNAPSHOTTER=cimfs", c)
+			if snapshotter != "vhdx" {
+				return nil, fmt.Errorf("the %s case needs LABCONTAINERS_WINDOWS_SNAPSHOTTER=vhdx", c)
 			}
 			cases[c] = true
 		case "windows":
 			for _, w := range []string{"windows-image-volume", "vhdx", "refs"} {
 				cases[w] = true
 			}
-			if snapshotter == "cimfs" {
+			if snapshotter == "vhdx" {
 				cases["hostprocess"], cases["reconfigure"] = true, true
 			}
 		default:
@@ -830,7 +830,7 @@ func (l *imageVolumeLab) windowsCase() {
 
 // The node-level prototypes below present their per-pod scratch at C:\scratch
 // on the node and run the container cases' own operations there
-// (imageVolumeWindowsOps), so every number is comparable with the cimfs
+// (imageVolumeWindowsOps), so every number is comparable with the vhdx
 // scratch layer. Their base holds the same files as the image.
 const imageVolumePrototypeBase = `function DiskPart([string[]]$lines) { $f=Join-Path $env:TEMP 'iv-diskpart.txt'; [IO.File]::WriteAllLines($f,$lines); $o = diskpart.exe /s $f; if($LASTEXITCODE -ne 0){throw ($o -join ' ')} }
 function Build-Base([string]$dir, [int]$mib) {

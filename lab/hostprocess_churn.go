@@ -9,11 +9,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The CimFS HostProcess go/no-go: every HostProcess pod on a cimfs CRI
-// snapshotter mounts its layer CIMs with a UnionFS scratch and binds the
-// volume root to C:\hpc through bindflt. hcsshim de9abdc1 recorded bindflt
+// The vhdx HostProcess go/no-go: every HostProcess pod on a vhdx CRI
+// snapshotter activates a scratch VHDX over its image's layer chain and binds
+// the volume root to C:\hpc through bindflt. hcsshim de9abdc1 recorded bindflt
 // mappings onto UnionFS/CimFS volumes bugchecking or hanging Windows Server
-// 2022 20348 within tens of mount cycles. The image is the one a production
+// 2022 20348 within tens of mount cycles; the inventory still counts CimFS
+// volumes, which a vhdx node has none of. The image is the one a production
 // HostProcess DaemonSet runs, so the layer chain matches; its nanoserver base
 // has no PowerShell, so the probe uses the image's cmd.exe to read and write
 // through the C:\hpc binding onto the scratch.

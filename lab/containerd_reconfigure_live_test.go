@@ -10,8 +10,8 @@ import (
 	"github.com/appmana/labcontainers/pkg/artifact"
 )
 
-// reconfigureCase is lab check 6, last in a cimfs run, after every result
-// whose verdict depends on the snapshotter. The node serves cimfs, so it
+// reconfigureCase is lab check 6, last in a vhdx run, after every result
+// whose verdict depends on the snapshotter. The node serves vhdx, so it
 // switches to windows, repeats that, and switches back. It runs as its own
 // subtest and only when nothing before it failed.
 func (l *imageVolumeLab) reconfigureCase() {
@@ -79,8 +79,8 @@ func (l *imageVolumeLab) reconfigure(path, sum string) {
 	}
 	original := state("1-before")
 	step("1-raw", l.exec(l.windows, 2*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", reconfigureRawScript(l.windowsCtr)))
-	inspect("1-inspect-cimfs", "cimfs", true, "cimfs")
-	inspect("1-inspect-windows", "windows", false, "cimfs")
+	inspect("1-inspect-vhdx", "vhdx", true, "vhdx")
+	inspect("1-inspect-windows", "windows", false, "vhdx")
 	// The service runs with --config runtime.toml; without -ConfigPath the
 	// transaction compares that against its default path and must refuse.
 	if r := run("1-inspect-default-config-path", "windows", "", true); r.ExitCode == 0 || !strings.Contains(string(r.Stdout)+string(r.Stderr), reconfigureConfigPath) {
@@ -118,15 +118,15 @@ func (l *imageVolumeLab) reconfigure(path, sum string) {
 		t.Errorf("the repeat restarted or rewrote: %v -> %v", switched, again)
 	}
 
-	// 4. Back to cimfs: the configuration is byte-identical to the original.
-	if r := run("4-reconfigure-cimfs", "cimfs", reconfigureConfigPath, false); r.ExitCode != 0 || result(r) != "CHANGED" {
-		t.Fatalf("reconfigure to cimfs: exit %d", r.ExitCode)
+	// 4. Back to vhdx: the configuration is byte-identical to the original.
+	if r := run("4-reconfigure-vhdx", "vhdx", reconfigureConfigPath, false); r.ExitCode != 0 || result(r) != "CHANGED" {
+		t.Fatalf("reconfigure to vhdx: exit %d", r.ExitCode)
 	}
 	if back := state("4-after"); back["IV_RC_CONFIG_SHA256"] != original["IV_RC_CONFIG_SHA256"] {
 		t.Errorf("restored configuration %s, original %s", back["IV_RC_CONFIG_SHA256"], original["IV_RC_CONFIG_SHA256"])
 	}
-	inspect("4-inspect-cimfs", "cimfs", true, "cimfs")
-	plugins("4", "cimfs")
+	inspect("4-inspect-vhdx", "vhdx", true, "vhdx")
+	plugins("4", "vhdx")
 
 	// 5. Kubelet back; the node is Ready.
 	step("5-start-kubelet", l.exec(l.windows, 2*time.Minute, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", reconfigureStartKubelet))

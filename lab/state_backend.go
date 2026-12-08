@@ -54,15 +54,15 @@ func (b linuxStateBackend) containerdDropIn() []byte {
 
 // windowsSnapshotter is the Windows node's containerd snapshotter for CRI
 // images, image volumes and unpacking: windows (wcifs over plain layer
-// directories) or cimfs (CimFS layers with a UnionFS scratch VHD).
+// directories) or vhdx (a chain of differencing VHDXs, one per layer).
 type windowsSnapshotter string
 
 func readWindowsSnapshotter(getenv func(string) string) (windowsSnapshotter, error) {
 	switch s := getenv("LABCONTAINERS_WINDOWS_SNAPSHOTTER"); s {
 	case "", "windows":
 		return "windows", nil
-	case "cimfs":
-		return "cimfs", nil
+	case "vhdx":
+		return "vhdx", nil
 	default:
 		return "", fmt.Errorf("unsupported Windows snapshotter %q", s)
 	}
@@ -70,7 +70,7 @@ func readWindowsSnapshotter(getenv func(string) string) (windowsSnapshotter, err
 
 // runtimeConfig selects the snapshotter the way the containerd playbook does
 // for containerd_snapshotter: unpack and differ, the CRI image snapshotter,
-// and cimfs among the diff service's differs, which CRI unpacks with.
+// and vhdx among the diff service's differs, which CRI unpacks with.
 func (s windowsSnapshotter) runtimeConfig(config []byte) []byte {
 	if s == "windows" {
 		return config
@@ -79,9 +79,9 @@ func (s windowsSnapshotter) runtimeConfig(config []byte) []byte {
 	out = strings.ReplaceAll(out, "differ = 'windows'", "differ = '"+string(s)+"'")
 	out += "\n[plugins.'io.containerd.cri.v1.images']\n  snapshotter = '" + string(s) + "'\n"
 	if diffServiceDefault.MatchString(out) {
-		return []byte(diffServiceDefault.ReplaceAllString(out, "${1}['windows', 'windows-lcow', 'cimfs']"))
+		return []byte(diffServiceDefault.ReplaceAllString(out, "${1}['windows', 'windows-lcow', 'vhdx']"))
 	}
-	return []byte(out + "\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'cimfs']\n")
+	return []byte(out + "\n[plugins.'io.containerd.service.v1.diff-service']\n  default = ['windows', 'windows-lcow', 'vhdx']\n")
 }
 
 var diffServiceDefault = regexp.MustCompile(`(\[plugins\.'io\.containerd\.service\.v1\.diff-service'\]\s+default = )\['windows', 'windows-lcow'\]`)
@@ -106,4 +106,4 @@ func qualificationRuntimeImages(s windowsSnapshotter) runtimeimages.Images {
 
 // windowsSnapshotSource is the snapshot directory in `ctr snapshots mounts`
 // output for either Windows snapshotter.
-var windowsSnapshotSource = regexp.MustCompile(`-t (?:windows-layer|CimFS) (\S+)`)
+var windowsSnapshotSource = regexp.MustCompile(`-t (?:windows-layer|vhdx) (\S+)`)
