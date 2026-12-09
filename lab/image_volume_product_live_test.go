@@ -461,17 +461,24 @@ echo "build container did not start again after the node restart" >&2; exit 1
 	for k, v := range l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter) {
 		rebooted[k] = v
 	}
+	// A restarted node runs each pod in a new sandbox with a fresh writable
+	// snapshot; the old sandbox's snapshot stays until the kubelet removes
+	// that sandbox. Deleting the pods must remove every one of them.
 	l.report("linux", backend, "node-restart", imageVolumeResult{}, rebooted)
-	if len(keys) != 2 {
-		t.Fatalf("after the node restart: source image snapshots %v", keys)
-	}
 
 	teardown := l.linuxMeasured(func() map[string]string {
-		return l.sh(10*time.Minute, `
+		return l.sh(11*time.Minute, `
 set -eu
 t0=$(date +%s%N)
 k0s kubectl delete deployment "$1" "$2" --wait=true >/dev/null
-until ! k0s ctr -n k8s.io snapshots --snapshotter "$3" ls | awk '{print $1}' | grep -q '/volume-source-image$'; do sleep 0.2; done
+while k0s ctr -n k8s.io snapshots --snapshotter "$3" ls | awk '{print $1}' | grep -q '/volume-source-image$'; do
+  if [ $(( $(date +%s%N) - t0 )) -ge 600000000000 ]; then
+    echo "source image snapshots left 10 min after their pods were deleted:" >&2
+    k0s ctr -n k8s.io snapshots --snapshotter "$3" ls | grep '/volume-source-image$' >&2
+    exit 1
+  fi
+  sleep 0.2
+done
 t1=$(date +%s%N)
 echo "IV_SNAPSHOTS_REMOVED_US=$(( (t1 - t0) / 1000 ))"
 `, "iv-product-"+child[:7], "iv-product-"+parent[:7], l.backend.Snapshotter)
