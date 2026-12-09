@@ -233,7 +233,7 @@ func TestProductImageVolumeWorkload(t *testing.T) {
 }
 
 func TestImageVolumeProductScriptsParse(t *testing.T) {
-	for name, script := range map[string]string{"ops": imageVolumeProductOps, "media": imageVolumeProductMedia, "start": imageVolumeProductStart, "settle": imageVolumeProductSettle, "snapshots": imageVolumeProductSnapshots} {
+	for name, script := range map[string]string{"ops": imageVolumeProductOps, "media": imageVolumeProductMedia, "start": imageVolumeProductStart, "settle": imageVolumeProductSettle, "snapshots": imageVolumeProductSnapshots, "cadence": imageVolumeWriteCadence} {
 		if out, err := exec.Command("bash", "-n", "-c", script).CombinedOutput(); err != nil {
 			t.Fatalf("%s: %s %v", name, out, err)
 		}

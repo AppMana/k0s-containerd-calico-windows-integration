@@ -143,6 +143,36 @@ verify)
 esac
 `
 
+// imageVolumeWriteCadence records, over 60 s of an idle node, each second the
+// state disk wrote at least 1000000 bytes and each btrfs transaction commit,
+// in ms of CLOCK_BOOTTIME since the window started, with the writeback
+// settings and the state disk's commit interval: what the quiesce gate waits
+// through.
+const imageVolumeWriteCadence = `
+set -eu
+dev=$(basename "$(readlink -f /dev/disk/by-id/virtio-lc-k0s-state)")
+sectors() { set -- $(cat "/sys/block/$dev/stat"); echo "$7"; }
+ms() { awk '{printf "%d", $1 * 1000}' /proc/uptime; }
+echo "IV_DIRTY_WRITEBACK_CS=$(cat /proc/sys/vm/dirty_writeback_centisecs)"
+echo "IV_DIRTY_EXPIRE_CS=$(cat /proc/sys/vm/dirty_expire_centisecs)"
+echo "IV_COMMIT_OPTION=$(findmnt -n -o OPTIONS /var/lib/k0s | tr , '\n' | grep '^commit=' || echo none)"
+T=/sys/kernel/tracing ev=/sys/kernel/tracing/events/btrfs/btrfs_transaction_commit traced=0
+clock=$(sed -n 's/.*\[\(.*\)\].*/\1/p' "$T/trace_clock")
+if [ -d "$ev" ]; then echo boot > "$T/trace_clock"; echo > "$T/trace"; echo 1 > "$ev/enable"; echo 1 > "$T/tracing_on"; traced=1; fi
+start=$(ms) prev=$(sectors) bursts=
+for i in $(seq 1 60); do
+  sleep 1
+  c=$(sectors); d=$(( (c - prev) * 512 )); prev=$c
+  [ "$d" -lt 1000000 ] || bursts="$bursts$(( $(ms) - start )):$d;"
+done
+echo "IV_CADENCE_BURSTS=$bursts"
+if [ "$traced" = 1 ]; then
+  echo 0 > "$ev/enable"
+  echo "IV_BTRFS_COMMITS_MS=$(sed -n 's/.* \([0-9][0-9]*\.[0-9]*\): btrfs_transaction_commit:.*/\1/p' "$T/trace" | awk -v s="$start" '{printf "%d;", $1 * 1000 - s}')"
+  echo > "$T/trace"; echo "$clock" > "$T/trace_clock"
+fi
+`
+
 // imageVolumeProductMedia mounts the offline media and checks the product inputs.
 const imageVolumeProductMedia = `
 set -eu
@@ -288,6 +318,7 @@ func (l *imageVolumeLab) productCase() {
 	t := l.t
 	backend := l.backend.String()
 	t.Log(l.must(l.linux, time.Minute, "sh", "-c", "uname -r; findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/k0s"))
+	l.report("linux", backend, "idle-write-cadence-60s", imageVolumeResult{}, l.sh(3*time.Minute, imageVolumeWriteCadence))
 	l.report("linux", backend, "product-media", imageVolumeResult{}, l.sh(20*time.Minute, imageVolumeProductMedia))
 	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
 	l.report("linux", backend, "product-baseline", imageVolumeResult{}, snapshots)
