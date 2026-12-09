@@ -419,21 +419,37 @@ echo "build container did not restart" >&2; exit 1
 	}
 
 	bootID := strings.TrimSpace(l.must(l.linux, 10*time.Second, "cat", "/proc/sys/kernel/random/boot_id"))
+	buildBefore := strings.TrimSpace(l.kubectl(time.Minute, "get", "pod", pod, "-o", `jsonpath={.status.containerStatuses[?(@.name=="build")].containerID}`))
 	t0 := time.Now()
 	if err := l.linux.Restart(l.ctx); err != nil {
 		t.Fatalf("restart linux: %v", err)
 	}
+	// Back once the API reports the node Ready from its new boot.
 	for {
-		r, err := l.try(l.linux, 10*time.Second, "cat", "/proc/sys/kernel/random/boot_id")
-		if err == nil && r.ExitCode == 0 && strings.TrimSpace(string(r.Stdout)) != bootID {
+		r, err := l.try(l.linux, 20*time.Second, "sh", "-c", `b=$(cat /proc/sys/kernel/random/boot_id); test "$b" != "$1" &&
+test "$(k0s kubectl --request-timeout=10s get node linux -o jsonpath='{.status.nodeInfo.bootID}')" = "$b" &&
+test "$(k0s kubectl --request-timeout=10s get node linux -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True`, "booted", bootID)
+		if err == nil && r.ExitCode == 0 {
 			break
 		}
 		if time.Since(t0) > 15*time.Minute {
-			t.Fatal("linux did not come back from the restart")
+			t.Fatal("linux did not come back Ready from the restart")
 		}
 		time.Sleep(5 * time.Second)
 	}
 	after := l.readyPod("iv-product-"+child[:7], "")
+	if after == pod {
+		l.sh(10*time.Minute, `
+set -eu
+for i in $(seq 1 300); do
+  id=$(k0s kubectl get pod "$1" -o jsonpath='{.status.containerStatuses[?(@.name=="build")].containerID}')
+  r=$(k0s kubectl get pod "$1" -o jsonpath='{.status.containerStatuses[?(@.name=="build")].ready}')
+  if [ -n "$id" ] && [ "$id" != "$2" ] && [ "$r" = true ]; then echo IV_BUILD_RESTARTED=1; exit 0; fi
+  sleep 2
+done
+echo "build container did not start again after the node restart" >&2; exit 1
+`, pod, buildBefore)
+	}
 	rebooted := map[string]string{"IV_BOOT_TO_READY_US": strconv.FormatInt(time.Since(t0).Microseconds(), 10), "IV_SAME_POD": strconv.FormatBool(after == pod)}
 	l.readyPod("iv-product-"+parent[:7], "")
 	keys := l.productVolumeKeys()
