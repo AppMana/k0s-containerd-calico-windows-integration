@@ -46,7 +46,7 @@ func readImageVolumeCases(getenv func(string) string, snapshotter windowsSnapsho
 	cases := map[string]bool{}
 	for _, c := range strings.Split(getenv("LABCONTAINERS_IMAGE_VOLUME_CASES"), ",") {
 		switch c {
-		case "linux", "windows-image-volume", "vhdx", "refs":
+		case "linux", "product", "windows-image-volume", "vhdx", "refs":
 			cases[c] = true
 		case "hostprocess", "reconfigure":
 			if snapshotter != "vhdx" {
@@ -61,7 +61,7 @@ func readImageVolumeCases(getenv func(string) string, snapshotter windowsSnapsho
 				cases["hostprocess"], cases["reconfigure"] = true, true
 			}
 		default:
-			return nil, fmt.Errorf("LABCONTAINERS_IMAGE_VOLUME_CASES lists linux, windows, windows-image-volume, vhdx, refs, hostprocess and/or reconfigure, not %q", c)
+			return nil, fmt.Errorf("LABCONTAINERS_IMAGE_VOLUME_CASES lists linux, product, windows, windows-image-volume, vhdx, refs, hostprocess and/or reconfigure, not %q", c)
 		}
 	}
 	return cases, nil
@@ -1103,6 +1103,9 @@ func (l *imageVolumeLab) qualify() {
 	l.kubeletGate("windows")
 	if l.cases["linux"] {
 		l.linuxCase()
+	}
+	if l.cases["product"] {
+		l.productCase()
 	}
 	if l.cases["windows-image-volume"] {
 		l.windowsCase()

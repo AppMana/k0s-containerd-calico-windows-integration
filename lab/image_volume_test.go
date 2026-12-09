@@ -160,6 +160,145 @@ func TestImageVolumeWorkloads(t *testing.T) {
 	}
 }
 
+// The product workload mounts a source image the way unity-gradle-image-writable
+// does: the image root read-write for materialize-source, and Assets, Packages
+// and ProjectSettings read-write into the build's project by subPath, with the
+// same image read-only beside it.
+func TestProductImageVolumeWorkload(t *testing.T) {
+	image := imageVolumeProductRepository + ":" + imageVolumeProductCommits[0] + "-linux"
+	d := productDeployment("e89272d", image, false)
+	if d.Name != "iv-product-e89272d" || d.Spec.Selector.MatchLabels["app"] != d.Name || d.Spec.Template.Labels["app"] != d.Name {
+		t.Fatalf("names: %+v", d.ObjectMeta)
+	}
+	volumes := map[string]v1.Volume{}
+	for _, v := range d.Spec.Template.Spec.Volumes {
+		volumes[v.Name] = v
+	}
+	for _, name := range []string{"source-image", "pristine"} {
+		if v := volumes[name]; v.Image == nil || v.Image.Reference != image || v.Image.PullPolicy != v1.PullNever {
+			t.Fatalf("volume %s: %+v", name, v)
+		}
+	}
+	if v := volumes["source"]; v.EmptyDir == nil {
+		t.Fatalf("source workspace: %+v", v)
+	}
+	if v := volumes["media"]; v.HostPath == nil || v.HostPath.Path != "/mnt/qualification" {
+		t.Fatalf("media: %+v", v)
+	}
+	mounts := map[string]map[string]v1.VolumeMount{}
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Image != upgradeLinuxImage || c.ImagePullPolicy != v1.PullNever {
+			t.Fatalf("container %s image %s", c.Name, c.Image)
+		}
+		mounts[c.Name] = map[string]v1.VolumeMount{}
+		for _, m := range c.VolumeMounts {
+			mounts[c.Name][m.MountPath] = m
+		}
+	}
+	materialize, build := mounts["materialize"], mounts["build"]
+	if m := materialize["/var/run/appmana/source-image"]; m.Name != "source-image" || m.ReadOnly || m.SubPath != "" {
+		t.Fatalf("materialize image root: %+v", m)
+	}
+	if m := materialize["/var/run/appmana/source-root"]; m.Name != "source" {
+		t.Fatalf("materialize source root: %+v", m)
+	}
+	if m := materialize["/media"]; m.Name != "media" || !m.ReadOnly {
+		t.Fatalf("materialize media: %+v", m)
+	}
+	if m := build["/workspace/source"]; m.Name != "source" {
+		t.Fatalf("build workspace: %+v", m)
+	}
+	for _, dir := range []string{"Assets", "Packages", "ProjectSettings"} {
+		if m := build["/workspace/source/"+dir]; m.Name != "source-image" || m.SubPath != dir || m.ReadOnly {
+			t.Fatalf("build %s: %+v", dir, m)
+		}
+	}
+	if m := build["/var/run/appmana/source-image"]; m.Name != "source-image" || m.ReadOnly {
+		t.Fatalf("build image root: %+v", m)
+	}
+	if m := build["/pristine"]; m.Name != "pristine" || !m.ReadOnly {
+		t.Fatalf("build pristine: %+v", m)
+	}
+	if m := build["/workspace/source/Library"]; m.Name != "library" {
+		t.Fatalf("build Library: %+v", m)
+	}
+	readOnly := productDeployment("per-object-ro", image, true)
+	for _, c := range readOnly.Spec.Template.Spec.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.Name == "source-image" && !m.ReadOnly {
+				t.Fatalf("read-only workload mounts %s writable", m.MountPath)
+			}
+		}
+	}
+}
+
+func TestImageVolumeProductScriptsParse(t *testing.T) {
+	for name, script := range map[string]string{"ops": imageVolumeProductOps, "media": imageVolumeProductMedia, "start": imageVolumeProductStart, "settle": imageVolumeProductSettle, "snapshots": imageVolumeProductSnapshots} {
+		if out, err := exec.Command("bash", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %s %v", name, out, err)
+		}
+	}
+}
+
+func TestImageVolumeProductOpsOnATree(t *testing.T) {
+	root := t.TempDir()
+	image, pristine, workspace := filepath.Join(root, "image"), filepath.Join(root, "pristine"), filepath.Join(root, "workspace")
+	for _, dir := range []string{image + "/Assets/Art", image + "/Packages", image + "/ProjectSettings", workspace} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"Assets/Art/mask.tif": strings.Repeat("m", 65536), "Assets/Art/mask.tif.meta": "guid: 1\n", "Assets/Art/small.png": "p",
+		"Assets/Art/small.png.meta": "guid: 2\n", "Packages/manifest.json": "{}\n", "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.3.10f1\n",
+	}
+	for p, body := range files {
+		if err := os.WriteFile(filepath.Join(image, p), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{"Assets", "Packages", "ProjectSettings"} {
+		if err := os.Symlink(filepath.Join(image, dir), filepath.Join(workspace, dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("cp", "-a", image, pristine).CombinedOutput(); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	run := func(args ...string) map[string]string {
+		t.Helper()
+		cmd := exec.Command("bash", append([]string{"-c", imageVolumeProductOps, "iv"}, args...)...)
+		cmd.Env = append(os.Environ(), "IV_IMAGE="+image, "IV_PRISTINE="+pristine, "IV_WORKSPACE="+workspace)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s %v", args, out, err)
+		}
+		m, err := parseImageVolumeMeasurements(string(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	largest := run("largest")
+	if largest["IV_PATH"] != "Assets/Art/mask.tif" || largest["IV_SIZE"] != "65536" {
+		t.Fatalf("largest: %v", largest)
+	}
+	written := run("write", "Assets/Art/mask.tif", "8")
+	if _, err := requireMicroseconds(written, "IV_US"); err != nil {
+		t.Fatal(err)
+	}
+	unity := run("unity", "Assets/Art/mask.tif")
+	if unity["IV_META_FILES"] != "2" || unity["IV_DELETED"] != "Assets/Art/small.png" || unity["IV_RENAME"] == "" {
+		t.Fatalf("unity: %v", unity)
+	}
+	if _, err := requireMicroseconds(unity, "IV_UNITY_US"); err != nil {
+		t.Fatal(err)
+	}
+	if verified := run("verify", "Assets/Art/mask.tif", "8", written["IV_BLOCK"], unity["IV_DELETED"]); verified["IV_VERIFIED"] != "ok" {
+		t.Fatalf("verify: %v", verified)
+	}
+}
+
 func TestParseImageVolumeMeasurements(t *testing.T) {
 	got, err := parseImageVolumeMeasurements("noise\nIV_COPYUP_WRITE_US=1500000\r\nIV_REWRITE_US=40\nIV_FILE=C:\\scratch\\x.dll\n")
 	if err != nil {
@@ -362,6 +501,10 @@ func TestImageVolumeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(c, "linux")
+	if c, err = readImageVolumeCases(get("product"), "windows"); err != nil || !c["product"] {
+		t.Fatal(c, err)
+	}
+	want(c)
 	for _, bad := range []string{"", "mac", "linux,", "hostprocess", "reconfigure"} {
 		if _, err := readImageVolumeCases(get(bad), "windows"); err == nil {
 			t.Fatalf("accepted %q on the windows snapshotter", bad)
