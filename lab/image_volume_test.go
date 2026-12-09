@@ -265,10 +265,21 @@ func TestImageVolumeProductOpsOnATree(t *testing.T) {
 	if out, err := exec.Command("cp", "-a", image, pristine).CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", out, err)
 	}
+	// The workload image's coreutils are BusyBox applets.
+	path := os.Getenv("PATH")
+	if busybox, err := exec.LookPath("busybox"); err == nil {
+		applets := t.TempDir()
+		for _, applet := range []string{"find", "stat", "sort", "date", "sed", "grep", "ls", "wc", "head", "cut", "dd", "sha256sum", "seq", "rm", "mkdir", "mv", "cat"} {
+			if err := os.Symlink(busybox, filepath.Join(applets, applet)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path = applets + ":" + path
+	}
 	run := func(args ...string) map[string]string {
 		t.Helper()
 		cmd := exec.Command("bash", append([]string{"-c", imageVolumeProductOps, "iv"}, args...)...)
-		cmd.Env = append(os.Environ(), "IV_IMAGE="+image, "IV_PRISTINE="+pristine, "IV_WORKSPACE="+workspace)
+		cmd.Env = append(os.Environ(), "PATH="+path, "IV_IMAGE="+image, "IV_PRISTINE="+pristine, "IV_WORKSPACE="+workspace)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v: %s %v", args, out, err)

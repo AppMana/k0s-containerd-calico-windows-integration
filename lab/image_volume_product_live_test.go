@@ -96,7 +96,7 @@ block() { dd if="$1" bs=4096 skip="$2" count=1 2>/dev/null | sha256sum | cut -d'
 op=$1; shift
 case $op in
 largest)
-  line=$(cd "$IV_PRISTINE" && find Assets -type f -printf '%s\t%p\n' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 | head -1)
+  line=$(cd "$IV_PRISTINE" && find Assets -type f -exec stat -c "%s$(printf '\t')%n" {} + | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 | head -1)
   echo "IV_SIZE=${line%%	*}"; echo "IV_PATH=${line#*	}";;
 write)
   head -c 4096 /dev/urandom > /tmp/block
@@ -342,15 +342,15 @@ func (l *imageVolumeLab) productCase() {
 	l.report("linux", backend, "product-mounted", imageVolumeResult{}, l.sh(time.Minute, imageVolumeLinuxSpace, data, l.backend.FS))
 
 	materialized := l.linuxMeasured(func() map[string]string {
-		out := l.kubectl(30*time.Minute, "exec", pod, "-c", "materialize", "--", "sh", "-ec", `
+		out := l.kubectl(30*time.Minute, "exec", pod, "-c", "materialize", "--", "bash", "-ec", `
 mkdir -p /var/run/appmana/git-mirror
 git clone -q --mirror /media/product-holotable.bundle /var/run/appmana/git-mirror/repo.git
-t0=$(date +%s%N)
+t0=${EPOCHREALTIME/./}
 APPMANA_SOURCE_IMAGE=/var/run/appmana/source-image/. APPMANA_SOURCE_IMAGE_WRITABLE=true \
 APPMANA_GIT_MIRROR_PATH=/var/run/appmana/git-mirror APPMANA_SOURCE_COMMIT=$1 APPMANA_SOURCE_ROOT=/var/run/appmana/source-root \
   sh /media/product-materialize-source.sh
-t1=$(date +%s%N)
-echo "IV_MATERIALIZE_US=$(( (t1 - t0) / 1000 ))"
+t1=${EPOCHREALTIME/./}
+echo "IV_MATERIALIZE_US=$((t1 - t0))"
 echo "IV_HEAD=$(git --git-dir=/var/run/appmana/source-root/.git rev-parse HEAD)"
 `, "materialize", child)
 		if !strings.Contains(out, "Assembled "+child+" from the writable source image") {
