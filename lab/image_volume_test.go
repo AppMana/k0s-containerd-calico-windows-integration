@@ -590,6 +590,9 @@ func TestImageVolumeCases(t *testing.T) {
 	if c, err = readImageVolumeCases(get("delta"), "windows"); err != nil || !c["delta"] {
 		t.Fatal(c, err)
 	}
+	if c, err = readImageVolumeCases(get("clone"), "windows"); err != nil || !c["clone"] || len(c) != 1 {
+		t.Fatal(c, err)
+	}
 	for _, bad := range []string{"", "mac", "linux,", "hostprocess", "reconfigure"} {
 		if _, err := readImageVolumeCases(get(bad), "windows"); err == nil {
 			t.Fatalf("accepted %q on the windows snapshotter", bad)
