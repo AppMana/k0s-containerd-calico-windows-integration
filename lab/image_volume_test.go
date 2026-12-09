@@ -240,6 +240,77 @@ func TestImageVolumeProductScriptsParse(t *testing.T) {
 	}
 }
 
+func TestImageVolumeDeltaScriptsParse(t *testing.T) {
+	for name, script := range map[string]string{"ops": imageVolumeDeltaOps, "mounts": imageVolumeDeltaMounts} {
+		if out, err := exec.Command("bash", "-n", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %s %v", name, out, err)
+		}
+	}
+}
+
+// The delta ops run on the tree the whiteout fixture's second commit presents.
+func TestImageVolumeDeltaOpsOnATree(t *testing.T) {
+	root := t.TempDir()
+	src, expected := filepath.Join(root, "src"), filepath.Join(root, "expected.txt")
+	files := map[string]string{"Gen/1.bin": "one-new\n", "Gen/3.bin": "three\n", "dir2file": "nowfile\n", "keep/a.txt": "a\n", "swap/inner.txt": "inner\n"}
+	var lines []string
+	for p, body := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, p)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, p), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, fmt.Sprintf("%x  %s", sha256.Sum256([]byte(body)), p))
+	}
+	if err := os.WriteFile(expected, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	path := os.Getenv("PATH")
+	if busybox, err := exec.LookPath("busybox"); err == nil {
+		applets := t.TempDir()
+		for _, applet := range []string{"find", "sort", "ls", "rm", "mkdir", "chmod", "cat", "tr", "head"} {
+			if err := os.Symlink(busybox, filepath.Join(applets, applet)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path = applets + ":" + path
+	}
+	run := func(args ...string) map[string]string {
+		t.Helper()
+		cmd := exec.Command("bash", append([]string{"-c", imageVolumeDeltaOps, "iv"}, args...)...)
+		cmd.Env = append(os.Environ(), "PATH="+path)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s %v", args, out, err)
+		}
+		m, err := parseImageVolumeMeasurements(string(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if m := run("tree", src, expected); m["IV_TREE"] != "match" || m["IV_FILES"] != "5" {
+		t.Fatalf("tree: %v", m)
+	}
+	// A whiteout that did not hide its directory leaves it behind, empty.
+	if err := os.Mkdir(filepath.Join(src, "Old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if m := run("tree", src, expected); m["IV_TREE"] == "match" {
+		t.Fatalf("an empty Old directory matched: %v", m)
+	}
+	if err := os.Remove(filepath.Join(src, "Old")); err != nil {
+		t.Fatal(err)
+	}
+	if m := run("writes", src); m["IV_WRITES"] != "ok" {
+		t.Fatalf("writes: %v", m)
+	}
+	if m := run("written", src); m["IV_WRITTEN"] != "ok" {
+		t.Fatalf("written: %v", m)
+	}
+}
+
 func TestImageVolumeProductOpsOnATree(t *testing.T) {
 	root := t.TempDir()
 	image, pristine, workspace := filepath.Join(root, "image"), filepath.Join(root, "pristine"), filepath.Join(root, "workspace")
@@ -516,6 +587,9 @@ func TestImageVolumeCases(t *testing.T) {
 		t.Fatal(c, err)
 	}
 	want(c)
+	if c, err = readImageVolumeCases(get("delta"), "windows"); err != nil || !c["delta"] {
+		t.Fatal(c, err)
+	}
 	for _, bad := range []string{"", "mac", "linux,", "hostprocess", "reconfigure"} {
 		if _, err := readImageVolumeCases(get(bad), "windows"); err == nil {
 			t.Fatalf("accepted %q on the windows snapshotter", bad)
