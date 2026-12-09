@@ -96,15 +96,27 @@ echo "IV_SNAPSHOTS_LEFT=$n"
 // /src and checks that /src changed and /pristine did not.
 const imageVolumeCloneCopyUp = `
 set -eu
-f=$(cd /pristine && find . -type f -printf '%s %P\n' | sort -n | tail -1 | cut -d' ' -f2-)
-before=$(sha256sum "/pristine/$f" | cut -d' ' -f1)
-head -c 4096 /dev/urandom | dd of="/src/$f" bs=4096 count=1 conv=notrunc status=none
-sync "/src/$f"
-src=$(sha256sum "/src/$f" | cut -d' ' -f1)
-pristine=$(sha256sum "/pristine/$f" | cut -d' ' -f1)
-echo "IV_COPY_UP_FILE=$f"
-echo "IV_COPY_UP_BYTES=$(stat -c %s "/src/$f")"
-[ "$src" != "$before" ] && [ "$pristine" = "$before" ] && cmp -s -i 4096 "/src/$f" "/pristine/$f" && echo IV_COPY_UP=ok || echo IV_COPY_UP=differs
+python3 -c 'import hashlib, os
+files = [os.path.join(d, f) for d, _, fs in os.walk("/pristine") for f in fs]
+largest = os.path.relpath(max(files, key=os.path.getsize), "/pristine")
+src, pristine = os.path.join("/src", largest), os.path.join("/pristine", largest)
+def digest(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as x:
+        for b in iter(lambda: x.read(1 << 20), b""): h.update(b)
+    return h.hexdigest()
+before = digest(pristine)
+block = os.urandom(4096)
+with open(src, "r+b") as x:
+    x.write(block); x.flush(); os.fsync(x.fileno())
+with open(src, "rb") as a, open(pristine, "rb") as b:
+    head_ok = a.read(4096) == block
+    b.seek(4096)
+    rest_ok = all(x == y for x, y in zip(iter(lambda: a.read(1 << 20), b""), iter(lambda: b.read(1 << 20), b"")))
+print("IV_COPY_UP_FILE=" + largest)
+print("IV_COPY_UP_BYTES=%d" % os.path.getsize(src))
+ok = head_ok and rest_ok and digest(pristine) == before and os.path.getsize(src) == os.path.getsize(pristine)
+print("IV_COPY_UP=" + ("ok" if ok else "differs"))'
 `
 
 func (l *imageVolumeLab) cloneStore(op string, before map[string]string) map[string]string {
