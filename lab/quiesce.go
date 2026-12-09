@@ -87,24 +87,37 @@ if($quiet -lt $hold){
 }
 
 // linuxScript is the gate in bash; counter is a command printing the
-// cumulative bytes written.
+// cumulative bytes written. The node is quiet once the bytes written over the
+// trailing Hold window average under the threshold: a btrfs state disk
+// commits its transaction every 30 s, one burst per Hold, which a
+// per-interval threshold never lets through. IV_QUIESCE_BURSTS lists the
+// last 40 intervals that wrote at or above the threshold, as <ms since the
+// gate started>:<bytes>, so their cadence shows what kept writing.
 func (g quiesceGate) linuxScript(counter string) string {
 	return fmt.Sprintf(`set -eu
 counter() { %s; }
 threshold=%d hold_ns=%d bound_ns=%d interval=%s
 start=$(date +%%s%%N)
-prev=$(counter); prev_t=$start; quiet=0; rate=0
+ts=("$start"); cs=("$(counter)"); rate=0; bursts=()
 while :; do
   sleep "$interval"
   c=$(counter); now=$(date +%%s%%N)
-  dt=$(( now - prev_t )); [ "$dt" -gt 0 ] || dt=1
-  rate=$(( (c - prev) * 1000000000 / dt ))
-  if [ "$rate" -lt "$threshold" ]; then quiet=$(( quiet + dt )); else quiet=0; fi
-  prev=$c; prev_t=$now
-  if [ "$quiet" -ge "$hold_ns" ]; then echo IV_QUIESCE_OK=1; break; fi
+  step=$(( now - ts[${#ts[@]}-1] )); [ "$step" -gt 0 ] || step=1
+  written=$(( c - cs[${#cs[@]}-1] ))
+  if [ $(( written * 1000000000 / step )) -ge "$threshold" ]; then
+    bursts+=("$(( (now - start) / 1000000 )):$written")
+    [ "${#bursts[@]}" -le 40 ] || bursts=("${bursts[@]:1}")
+  fi
+  ts+=("$now"); cs+=("$c")
+  # Keep the newest sample at least Hold old as the start of the window.
+  while [ "${#ts[@]}" -gt 2 ] && [ $(( now - ts[1] )) -ge "$hold_ns" ]; do ts=("${ts[@]:1}"); cs=("${cs[@]:1}"); done
+  span=$(( now - ts[0] )); [ "$span" -gt 0 ] || span=1
+  rate=$(( (c - cs[0]) * 1000000000 / span ))
+  if [ "$span" -ge "$hold_ns" ] && [ "$rate" -lt "$threshold" ]; then echo IV_QUIESCE_OK=1; break; fi
   if [ $(( now - start )) -ge "$bound_ns" ]; then echo IV_QUIESCE_OK=0; break; fi
 done
 echo "IV_QUIESCE_US=$(( ($(date +%%s%%N) - start) / 1000 ))"
 echo "IV_QUIESCE_LAST_RATE=$rate"
+echo "IV_QUIESCE_BURSTS=$(IFS=';'; echo "${bursts[*]}")"
 `, counter, g.ThresholdBytesPerSecond, g.Hold.Nanoseconds(), g.Bound.Nanoseconds(), fmt.Sprintf("%.3f", g.Interval.Seconds()))
 }

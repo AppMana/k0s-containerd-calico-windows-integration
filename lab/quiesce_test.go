@@ -58,6 +58,41 @@ func TestQuiesceGateLinux(t *testing.T) {
 	}
 }
 
+// A btrfs state disk commits its transaction every 30 s, a burst above the
+// per-second threshold; the Linux gate passes once the trailing Hold window
+// averages under the threshold, and still fails on sustained write-back.
+func TestQuiesceGateLinuxToleratesPeriodicCommits(t *testing.T) {
+	g := quiesceGate{ThresholdBytesPerSecond: 1000000, Hold: 300 * time.Millisecond, Bound: 5 * time.Second, Interval: 50 * time.Millisecond}
+	dir := t.TempDir()
+	periodic := `n=$(( $(cat ` + dir + `/p 2>/dev/null || echo 0) + 1 )); echo $n > ` + dir + `/p; echo $(( (n / 5) * 100000 ))`
+	out, err := exec.Command("bash", "-c", g.linuxScript(periodic)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	m, err := parseImageVolumeMeasurements(string(out))
+	if err != nil || m["IV_QUIESCE_OK"] != "1" {
+		t.Fatalf("periodic 100 kB commits every 250 ms kept the gate closed: %s %v", out, err)
+	}
+	bursts := strings.Split(m["IV_QUIESCE_BURSTS"], ";")
+	if m["IV_QUIESCE_BURSTS"] == "" {
+		t.Fatalf("gate did not name the bursts it waited through: %s", out)
+	}
+	for _, b := range bursts {
+		if ms, bytes, ok := strings.Cut(b, ":"); !ok || ms == "" || bytes != "100000" {
+			t.Fatalf("burst %q is not <ms since start>:<bytes>: %s", b, out)
+		}
+	}
+	g.Bound = time.Second
+	sustained := `n=$(( $(cat ` + dir + `/s 2>/dev/null || echo 0) + 1 )); echo $n > ` + dir + `/s; echo $(( n * 200000 ))`
+	out, err = exec.Command("bash", "-c", g.linuxScript(sustained)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	if m, err := parseImageVolumeMeasurements(string(out)); err != nil || m["IV_QUIESCE_OK"] != "0" {
+		t.Fatalf("4 MB/s of sustained write-back passed: %s %v", out, err)
+	}
+}
+
 func TestMeasuredCasesUseTheProductionGate(t *testing.T) {
 	g := imageVolumeQuiesce
 	if g.ThresholdBytesPerSecond != 1000000 || g.Hold != 30*time.Second || g.Bound != 10*time.Minute || g.Interval != time.Second {

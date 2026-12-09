@@ -598,7 +598,10 @@ func sortStrings(s []string) {
 func (l *imageVolumeLab) quiesced(m map[string]string) int64 {
 	l.t.Helper()
 	if m["IV_QUIESCE_OK"] != "1" {
-		l.t.Fatalf("node disk did not write under %d B/s for %s within %s: %v", imageVolumeQuiesce.ThresholdBytesPerSecond, imageVolumeQuiesce.Hold, imageVolumeQuiesce.Bound, m)
+		l.t.Fatalf("node disk did not write under %d B/s over %s within %s: %v", imageVolumeQuiesce.ThresholdBytesPerSecond, imageVolumeQuiesce.Hold, imageVolumeQuiesce.Bound, m)
+	}
+	if b, ok := m["IV_QUIESCE_BURSTS"]; ok {
+		l.t.Logf("IV_QUIESCE_BURSTS us=%s %s", m["IV_QUIESCE_US"], b)
 	}
 	return atoi(l.t, m, "IV_QUIESCE_US")
 }
