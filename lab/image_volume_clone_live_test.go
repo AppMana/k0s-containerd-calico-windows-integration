@@ -75,21 +75,26 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 // imageVolumeCloneImagesRemove removes images, with the name@digest and
 // config ID records the CRI plugin adds for them, and waits until garbage
-// collection leaves no more than a number of snapshots.
+// collection removes snapshot keys created during the series.
 const imageVolumeCloneImagesRemove = `
 set -eu
-snapshotter=$1 keep=$2; shift 2
+snapshotter=$1 baseline=$2; shift 2
 all=$(k0s ctr -n k8s.io images ls | tail -n +2)
 digests=$(for name in "$@"; do printf '%s\n' "$all" | awk -v n="$name" '$1 == n {print $3}'; done | sort -u)
-refs=$(printf '%s\n' "$all" | awk -v d="$(echo $digests)" 'BEGIN {split(d, a, " "); for (i in a) want[a[i]] = 1} want[$3] {print $1}')
-k0s ctr -n k8s.io images rm --sync $refs >/dev/null
-echo "IV_REFS_REMOVED=$(echo $refs | wc -w)"
+refs=$(printf '%s\n' "$all" | awk -v d="$(echo $digests)" 'BEGIN {split(d, a, " "); for (i in a) want[a[i]] = 1} want[$3] {print $1}' | sort -u)
+newrefs=$(printf '%s\n' "$refs" | comm -23 - "$baseline/images")
+test -n "$newrefs"
+k0s ctr -n k8s.io images rm --sync $newrefs >/dev/null
+echo "IV_REFS_REMOVED=$(echo $newrefs | wc -w)"
 for i in $(seq 1 150); do
-  n=$(k0s ctr -n k8s.io snapshots --snapshotter "$snapshotter" ls | tail -n +2 | grep -c . || true)
-  [ "$n" -gt "$keep" ] || break
+  k0s ctr -n k8s.io snapshots --snapshotter "$snapshotter" ls > "$baseline/current"
+  awk 'NR > 1 {print $1}' "$baseline/current" | sort -u > "$baseline/keys"
+  left=$(comm -13 "$baseline/snapshots" "$baseline/keys")
+  [ -n "$left" ] || break
   sleep 2
 done
-echo "IV_SNAPSHOTS_LEFT=$n"
+echo "IV_NEW_SNAPSHOTS=$(echo $left)"
+rm -rf "$baseline"
 `
 
 // imageVolumeCloneCopyUp overwrites the first block of the largest file under
@@ -146,6 +151,13 @@ func (l *imageVolumeLab) cloneCase() {
 	baseline := l.cloneStore("clone-baseline", nil)
 
 	for _, series := range []string{"legacy", "clone"} {
+		keys := strings.TrimSpace(l.must(l.linux, time.Minute, "sh", "-ec", `
+dir=$(mktemp -d)
+k0s ctr -n k8s.io snapshots --snapshotter "$1" ls > "$dir/current"
+awk 'NR > 1 {print $1}' "$dir/current" | sort -u > "$dir/snapshots"
+k0s ctr -n k8s.io images ls -q > "$dir/current"
+sort -u "$dir/current" > "$dir/images"
+echo "$dir"`, "sh", l.backend.Snapshotter))
 		before := l.cloneStore(series+"-start", nil)
 		snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
 		for _, archive := range order {
@@ -204,9 +216,9 @@ func (l *imageVolumeLab) cloneCase() {
 				names = append(names, images[archive])
 			}
 		}
-		removed := l.sh(10*time.Minute, imageVolumeCloneImagesRemove, append([]string{l.backend.Snapshotter, baseline["IV_SNAPSHOTS"]}, names...)...)
+		removed := l.sh(10*time.Minute, imageVolumeCloneImagesRemove, append([]string{l.backend.Snapshotter, keys}, names...)...)
 		l.report("linux", backend, series+"-removed", imageVolumeResult{}, removed)
-		if removed["IV_SNAPSHOTS_LEFT"] != baseline["IV_SNAPSHOTS"] {
+		if removed["IV_NEW_SNAPSHOTS"] != "" {
 			t.Fatalf("removing the %s images left snapshots: %v", series, removed)
 		}
 	}
