@@ -73,12 +73,17 @@ echo "IV_BLOBS_LEFT=$left"
 sync; echo 3 > /proc/sys/vm/drop_caches
 `
 
-// imageVolumeCloneImagesRemove removes images and waits until garbage
+// imageVolumeCloneImagesRemove removes images, with the name@digest and
+// config ID records the CRI plugin adds for them, and waits until garbage
 // collection leaves no more than a number of snapshots.
 const imageVolumeCloneImagesRemove = `
 set -eu
 snapshotter=$1 keep=$2; shift 2
-k0s ctr -n k8s.io images rm --sync "$@" >/dev/null
+all=$(k0s ctr -n k8s.io images ls | tail -n +2)
+digests=$(for name in "$@"; do printf '%s\n' "$all" | awk -v n="$name" '$1 == n {print $3}'; done | sort -u)
+refs=$(printf '%s\n' "$all" | awk -v d="$(echo $digests)" 'BEGIN {split(d, a, " "); for (i in a) want[a[i]] = 1} want[$3] {print $1}')
+k0s ctr -n k8s.io images rm --sync $refs >/dev/null
+echo "IV_REFS_REMOVED=$(echo $refs | wc -w)"
 for i in $(seq 1 150); do
   n=$(k0s ctr -n k8s.io snapshots --snapshotter "$snapshotter" ls | tail -n +2 | grep -c . || true)
   [ "$n" -gt "$keep" ] || break
