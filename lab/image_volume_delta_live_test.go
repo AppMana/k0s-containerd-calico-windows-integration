@@ -130,14 +130,16 @@ esac
 // volume on the node, its lower layer count and option bytes.
 const imageVolumeDeltaMounts = `
 set -eu
-awk '$0 ~ /image-volumes/ && / - overlay / {
+awk 'BEGIN { printf "IV_MOUNTS=" }
+$0 ~ /image-volumes/ && / - overlay / {
+  found = 1
   n = split($0, f, " - overlay ")
   split(f[2], g, " "); opts = g[2]
   lowers = 0
   if (match(opts, /lowerdir=[^,]*/)) lowers = split(substr(opts, RSTART + 9, RLENGTH - 9), l, ":")
   printf "%d:%d;", lowers, length(opts)
-}' /proc/self/mountinfo | sed 's/^/IV_MOUNTS=/'
-echo
+}
+END { print (found ? "" : "none") }' "${1:-/proc/self/mountinfo}"
 `
 
 func (l *imageVolumeLab) deltaExec(pod string, timeout time.Duration, args ...string) map[string]string {

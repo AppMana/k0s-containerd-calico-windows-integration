@@ -679,3 +679,27 @@ func TestMixedImageVolumeStores(t *testing.T) {
 		t.Fatalf("backend %+v, config %s, err %v", b, b.containerdDropIn(), err)
 	}
 }
+
+func TestImageVolumeOverlayMountMeasurements(t *testing.T) {
+	options := "rw,lowerdir=/a:/b:/c"
+	for _, tc := range []struct{ fs, options, want string }{
+		{"btrfs", "rw,subvol=/active/123", "none"},
+		{"overlay", options, fmt.Sprintf("3:%d;", len(options))},
+	} {
+		t.Run(tc.fs, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mountinfo")
+			line := fmt.Sprintf("42 24 0:49 / /run/image-volumes/example rw - %s source %s\n", tc.fs, tc.options)
+			if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("sh", "-c", imageVolumeDeltaMounts, "sh", path).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			m, err := parseImageVolumeMeasurements(string(out))
+			if err != nil || m["IV_MOUNTS"] != tc.want {
+				t.Fatalf("mount measurements %v, error %v, want %q", m, err, tc.want)
+			}
+		})
+	}
+}
