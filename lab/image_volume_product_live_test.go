@@ -247,7 +247,7 @@ func (l *imageVolumeLab) productExec(pod, container string, timeout time.Duratio
 
 func (l *imageVolumeLab) productVolumeKeys() []string {
 	l.t.Helper()
-	out := l.must(l.linux, time.Minute, "k0s", "ctr", "-n", "k8s.io", "snapshots", "--snapshotter", l.backend.Snapshotter, "ls")
+	out := l.must(l.linux, time.Minute, "k0s", "ctr", "-n", "k8s.io", "snapshots", "--snapshotter", l.backend.VolumeSnapshotter, "ls")
 	var keys []string
 	for _, line := range strings.Split(out, "\n") {
 		if f := strings.Fields(line); len(f) > 0 && strings.HasSuffix(f[0], "/volume-"+imageVolumeProductVolume) {
@@ -261,7 +261,7 @@ func (l *imageVolumeLab) productVolumeKeys() []string {
 // snapshots it added. It returns the import error instead of failing.
 func (l *imageVolumeLab) productImport(op, archive, image string, before map[string]string) (map[string]string, error) {
 	ctr := []string{"k0s", "ctr", "-n", "k8s.io"}
-	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.Snapshotter, LocalImport: true}
+	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.VolumeSnapshotter, LocalImport: true}
 	var importErr error
 	r := l.linuxMeasured(func() map[string]string {
 		ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
@@ -273,7 +273,7 @@ func (l *imageVolumeLab) productImport(op, archive, image string, before map[str
 		}
 		return map[string]string{"IV_IMPORT_US": strconv.FormatInt(time.Since(t0).Microseconds(), 10)}
 	})
-	after := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
+	after := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter)
 	extra := map[string]string{"IV_IMPORT_US": r.Values["IV_IMPORT_US"]}
 	for k, v := range after {
 		extra[k] = v
@@ -301,7 +301,7 @@ func (l *imageVolumeLab) productStart(op string, d *appsv1.Deployment) string {
 	r := l.linuxMeasured(func() map[string]string {
 		return l.sh(11*time.Minute, imageVolumeProductStart, manifest, d.Name)
 	})
-	l.report("linux", l.backend.String(), op, r, l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter))
+	l.report("linux", l.backend.String(), op, r, l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter))
 	l.t.Logf("IMAGE_VOLUME_RESULT os=linux backend=%s op=%s-time pod_start_us=%s", l.backend.String(), op, r.Values["IV_POD_START_US"])
 	return l.readyPod(d.Name, "")
 }
@@ -320,7 +320,7 @@ func (l *imageVolumeLab) productCase() {
 	t.Log(l.must(l.linux, time.Minute, "sh", "-c", "uname -r; findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/k0s"))
 	l.report("linux", backend, "idle-write-cadence-60s", imageVolumeResult{}, l.sh(3*time.Minute, imageVolumeWriteCadence))
 	l.report("linux", backend, "product-media", imageVolumeResult{}, l.sh(20*time.Minute, imageVolumeProductMedia))
-	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
+	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter)
 	l.report("linux", backend, "product-baseline", imageVolumeResult{}, snapshots)
 
 	// The parent commit first: the child then reuses what the registry shares.
@@ -458,7 +458,7 @@ echo "build container did not start again after the node restart" >&2; exit 1
 	verify := l.exec(l.linux, 5*time.Minute, "k0s", "kubectl", "exec", after, "-c", "build", "--", "env", "IV_IMAGE=/var/run/appmana/source-image", "IV_WORKSPACE=/workspace/source", "IV_PRISTINE=/pristine",
 		"bash", "-c", imageVolumeProductOps, "iv", "verify", path, index, first.Block, deleted)
 	rebooted["IV_WRITES_KEPT"] = strconv.FormatBool(verify.ExitCode == 0)
-	for k, v := range l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter) {
+	for k, v := range l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter) {
 		rebooted[k] = v
 	}
 	// A restarted node runs each pod in a new sandbox with a fresh writable
@@ -481,9 +481,9 @@ while k0s ctr -n k8s.io snapshots --snapshotter "$3" ls | awk '{print $1}' | gre
 done
 t1=$(date +%s%N)
 echo "IV_SNAPSHOTS_REMOVED_US=$(( (t1 - t0) / 1000 ))"
-`, "iv-product-"+child[:7], "iv-product-"+parent[:7], l.backend.Snapshotter)
+`, "iv-product-"+child[:7], "iv-product-"+parent[:7], l.backend.VolumeSnapshotter)
 	})
-	l.report("linux", backend, "product-teardown", teardown, l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter))
+	l.report("linux", backend, "product-teardown", teardown, l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter))
 }
 
 func contains(s []string, v string) bool {

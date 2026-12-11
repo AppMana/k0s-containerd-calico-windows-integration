@@ -150,7 +150,7 @@ func (l *imageVolumeLab) deltaExec(pod string, timeout time.Duration, args ...st
 // snapshots and content the node holds afterwards.
 func (l *imageVolumeLab) deltaImport(op, archive, image string, before map[string]string) map[string]string {
 	t := l.t
-	images := runtimeimages.Images{Command: []string{"k0s", "ctr", "-n", "k8s.io"}, Snapshotter: l.backend.Snapshotter, LocalImport: true}
+	images := runtimeimages.Images{Command: []string{"k0s", "ctr", "-n", "k8s.io"}, Snapshotter: l.backend.VolumeSnapshotter, LocalImport: true}
 	sample := l.sh(time.Minute, imageVolumeLinuxSample)
 	ctx, cancel := context.WithTimeout(l.ctx, 30*time.Minute)
 	defer cancel()
@@ -165,7 +165,7 @@ func (l *imageVolumeLab) deltaImport(op, archive, image string, before map[strin
 	}
 	sync := l.sh(5*time.Minute, imageVolumeLinuxSync)
 	after := l.sh(time.Minute, imageVolumeLinuxSample)
-	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
+	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter)
 	extra := map[string]string{"IV_IMPORT_US": strconv.FormatInt(importUS, 10)}
 	for k, v := range snapshots {
 		extra[k] = v
@@ -221,7 +221,7 @@ func (l *imageVolumeLab) deltaCase() {
 		t.Fatalf("delta-images.txt lists no %s", archive)
 		return ""
 	}
-	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
+	snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter)
 
 	// Whiteouts and opaque directories stay in effect read-only, writable, through copy-up and a container restart.
 	for _, archive := range []string{"whiteout-000.tar", "whiteout-001.tar"} {

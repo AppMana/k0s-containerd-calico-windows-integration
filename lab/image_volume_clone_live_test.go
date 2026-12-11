@@ -126,7 +126,7 @@ print("IV_COPY_UP=" + ("ok" if ok else "differs"))'
 
 func (l *imageVolumeLab) cloneStore(op string, before map[string]string) map[string]string {
 	t := l.t
-	m := l.sh(10*time.Minute, imageVolumeCloneStore, l.backend.Snapshotter)
+	m := l.sh(10*time.Minute, imageVolumeCloneStore, l.backend.VolumeSnapshotter)
 	if before != nil {
 		for _, k := range []string{"IV_CONTENT_BYTES", "IV_SNAPSHOT_DU_BYTES", "IV_SNAPSHOT_SHARED_BYTES", "IV_USED"} {
 			m[strings.TrimSuffix(k, "_BYTES")+"_ADDED_BYTES"] = strconv.FormatInt(atoi(t, m, k)-atoi(t, before, k), 10)
@@ -157,9 +157,9 @@ k0s ctr -n k8s.io snapshots --snapshotter "$1" ls > "$dir/current"
 awk 'NR > 1 {print $1}' "$dir/current" | sort -u > "$dir/snapshots"
 k0s ctr -n k8s.io images ls -q > "$dir/current"
 sort -u "$dir/current" > "$dir/images"
-echo "$dir"`, "sh", l.backend.Snapshotter))
+echo "$dir"`, "sh", l.backend.VolumeSnapshotter))
 		before := l.cloneStore(series+"-start", nil)
-		snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.Snapshotter)
+		snapshots := l.sh(5*time.Minute, imageVolumeProductSnapshots, l.backend.VolumeSnapshotter)
 		for _, archive := range order {
 			if !strings.HasPrefix(archive, series+"-") {
 				continue
@@ -216,7 +216,7 @@ echo "$dir"`, "sh", l.backend.Snapshotter))
 				names = append(names, images[archive])
 			}
 		}
-		removed := l.sh(10*time.Minute, imageVolumeCloneImagesRemove, append([]string{l.backend.Snapshotter, keys}, names...)...)
+		removed := l.sh(10*time.Minute, imageVolumeCloneImagesRemove, append([]string{l.backend.VolumeSnapshotter, keys}, names...)...)
 		l.report("linux", backend, series+"-removed", imageVolumeResult{}, removed)
 		if removed["IV_NEW_SNAPSHOTS"] != "" {
 			t.Fatalf("removing the %s images left snapshots: %v", series, removed)

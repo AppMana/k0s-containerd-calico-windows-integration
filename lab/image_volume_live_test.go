@@ -679,7 +679,7 @@ func (l *imageVolumeLab) linuxCase() {
 	t.Log(l.must(l.linux, time.Minute, "sh", "-c", "uname -r; cat /sys/module/overlay/parameters/metacopy; findmnt -n -o SOURCE,FSTYPE,OPTIONS /var/lib/k0s; command -v filefrag btrfs mkfs.xfs mkfs.btrfs || true; case "+l.backend.FS+" in xfs) xfs_info /var/lib/k0s;; btrfs) btrfs filesystem df /var/lib/k0s;; esac"))
 	const dir = "/var/lib/k0s/image-volume-build"
 	l.must(l.linux, 20*time.Minute, "sh", "-ec", imageVolumeLinuxImageScript, "build", dir, strconv.Itoa(imageVolumeLargeMiB), imageVolumeLinuxImage)
-	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.Snapshotter, LocalImport: true}
+	images := runtimeimages.Images{Command: ctr, Snapshotter: l.backend.VolumeSnapshotter, LocalImport: true}
 	importCtx, cancel := context.WithTimeout(l.ctx, 20*time.Minute)
 	err := images.Import(importCtx, l.linux.Commands(), []string{dir + "/image.tar"}, false)
 	if err == nil {
@@ -697,7 +697,12 @@ func (l *imageVolumeLab) linuxCase() {
 
 	l.apply(imageVolumeDeployment("linux", upgradeLinuxImage, imageVolumeLinuxImage))
 	pod := l.readyPod("iv-linux", "")
-	key := l.one(l.snapshotKeys(l.linux, ctr, l.backend.Snapshotter), "Linux scratch snapshot")
+	key := l.one(l.snapshotKeys(l.linux, ctr, l.backend.VolumeSnapshotter), "Linux scratch snapshot")
+	if l.backend.VolumeSnapshotter != l.backend.Snapshotter {
+		if keys := l.snapshotKeys(l.linux, ctr, l.backend.Snapshotter); len(keys) != 0 {
+			t.Fatalf("unexpected image volume snapshots in container root store: %v", keys)
+		}
+	}
 	data := l.linuxDataPath(key)
 	original := l.inPod(pod, "writer", time.Minute, "original")
 	t.Logf("IMAGE_VOLUME_LINUX_ORIGINAL %v", original)
@@ -745,12 +750,12 @@ t2=$(date +%s%N)
 ! grep -qF " $key " /proc/mounts
 echo "IV_SNAPSHOT_REMOVED_US=$(( (t1 - t0) / 1000 ))"
 echo "IV_DATA_REMOVED_US=$(( (t2 - t0) / 1000 ))"
-`, key, data, pod, l.backend.Snapshotter)
+`, key, data, pod, l.backend.VolumeSnapshotter)
 	})
 	l.report("linux", backend, "teardown", teardown, teardown.Values)
 	fresh := l.readyPod("iv-linux", pod)
 	l.inPod(fresh, "writer", time.Minute, "fresh", original["IV_ORIGINAL"], original["IV_APPEND_BYTES"])
-	if keys := l.snapshotKeys(l.linux, ctr, l.backend.Snapshotter); len(keys) != 1 || keys[0] == key {
+	if keys := l.snapshotKeys(l.linux, ctr, l.backend.VolumeSnapshotter); len(keys) != 1 || keys[0] == key {
 		t.Fatalf("replacement scratch snapshots %v (old %s)", keys, key)
 	}
 	l.kubectl(2*time.Minute, "delete", "deployment", "iv-linux", "--wait=true")

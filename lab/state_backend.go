@@ -13,7 +13,7 @@ import (
 // linuxStateBackend is the filesystem of the Linux controller's k0s state disk
 // and the snapshotter its containerd unpacks images and image volumes with.
 type linuxStateBackend struct {
-	FS, Snapshotter string
+	FS, Snapshotter, VolumeSnapshotter string
 }
 
 func readLinuxStateBackend(getenv func(string) string) (linuxStateBackend, error) {
@@ -38,14 +38,39 @@ func readLinuxStateBackend(getenv func(string) string) (linuxStateBackend, error
 	default:
 		return b, fmt.Errorf("unsupported snapshotter %q", b.Snapshotter)
 	}
+	b.VolumeSnapshotter = getenv("LABCONTAINERS_IMAGE_VOLUME_SNAPSHOTTER")
+	if b.VolumeSnapshotter == "" {
+		b.VolumeSnapshotter = b.Snapshotter
+	}
+	if b.VolumeSnapshotter != b.Snapshotter && (b.VolumeSnapshotter != "btrfs" || b.FS != "btrfs") {
+		return b, fmt.Errorf("unsupported image volume snapshotter %q on %s", b.VolumeSnapshotter, b.FS)
+	}
 	return b, nil
 }
 
-func (b linuxStateBackend) String() string { return b.FS + "/" + b.Snapshotter }
+func (b linuxStateBackend) String() string {
+	if b.VolumeSnapshotter != b.Snapshotter {
+		return b.FS + "/" + b.Snapshotter + "+volumes=" + b.VolumeSnapshotter
+	}
+	return b.FS + "/" + b.Snapshotter
+}
 
 // containerdDropIn is the k0s containerd.d configuration selecting a
 // snapshotter other than the default overlayfs for CRI images.
 func (b linuxStateBackend) containerdDropIn() []byte {
+	if b.VolumeSnapshotter != b.Snapshotter {
+		return []byte(fmt.Sprintf(`version = 3
+[plugins.'io.containerd.cri.v1.images']
+  snapshotter = '%s'
+  image_volume_snapshotter = '%s'
+[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+  platform = 'linux/amd64'
+  snapshotter = '%s'
+[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+  platform = 'linux/amd64'
+  snapshotter = '%s'
+`, b.Snapshotter, b.VolumeSnapshotter, b.Snapshotter, b.VolumeSnapshotter))
+	}
 	if b.Snapshotter == "overlayfs" {
 		return nil
 	}

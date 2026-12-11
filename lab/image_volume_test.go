@@ -528,7 +528,7 @@ func TestLinuxStateBackend(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		fs, snapshotter, want string
-		dropIn            bool
+		dropIn                bool
 	}{
 		{"", "", "ext4/overlayfs", false},
 		{"xfs", "", "xfs/overlayfs", false},
@@ -607,7 +607,7 @@ func TestImageVolumeWindowsScriptsParse(t *testing.T) {
 	}
 	scripts := map[string]string{
 		"ops": imageVolumeWindowsOps, "sample": imageVolumeWindowsSample, "sync": imageVolumeWindowsSync,
-		"image": imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "vhdx"),
+		"image":      imageVolumeWindowsImageScript([]string{`C:\LabQualification\k0s.exe`, "ctr"}, "vhdx"),
 		"vhdx-setup": fmt.Sprintf(imageVolumeVHDXSetup, imageVolumeLargeMiB), "vhdx-attach": imageVolumeVHDXAttach,
 		"vhdx-detach": imageVolumeVHDXDetach, "vhdx-cleanup": imageVolumeVHDXCleanup,
 		"refs-setup": fmt.Sprintf(imageVolumeRefsSetup, imageVolumeLargeMiB), "refs-attach": imageVolumeRefsAttach,
@@ -668,5 +668,14 @@ func TestWindowsSnapshotterBackend(t *testing.T) {
 		if m := windowsSnapshotSource.FindStringSubmatch(out); m == nil || !strings.HasPrefix(m[1], `C:\s\`) {
 			t.Fatalf("no source in %q", out)
 		}
+	}
+}
+
+func TestMixedImageVolumeStores(t *testing.T) {
+	env := map[string]string{"LABCONTAINERS_K0S_STATE_FS": "btrfs", "LABCONTAINERS_IMAGE_VOLUME_SNAPSHOTTER": "btrfs"}
+	b, err := readLinuxStateBackend(func(key string) string { return env[key] })
+	if err != nil || b.Snapshotter != "overlayfs" || b.VolumeSnapshotter != "btrfs" ||
+		!strings.Contains(string(b.containerdDropIn()), "image_volume_snapshotter = 'btrfs'") {
+		t.Fatalf("backend %+v, config %s, err %v", b, b.containerdDropIn(), err)
 	}
 }
