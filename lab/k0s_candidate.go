@@ -21,9 +21,16 @@ type k0sCandidate struct {
 	SourceRevision string `json:"sourceRevision"`
 	LinuxSHA256    string `json:"linuxSHA256"`
 	WindowsSHA256  string `json:"windowsSHA256"`
+	// Release names a published AppMana/forks-k0s release tag. Its version is
+	// the tag, and SourceRevision is the full commit the tag resolves to.
+	Release string `json:"release,omitempty"`
 }
 
-var candidateSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	candidateSHA256   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	candidateRevision = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	candidateRelease  = regexp.MustCompile(`^\.appmana\.nllb\.[0-9]+$`)
+)
 
 func readK0sCandidate(ctx context.Context, getenv func(string) string) (*k0sCandidate, error) {
 	path, digest := getenv("LABCONTAINERS_K0S_CANDIDATE"), getenv("LABCONTAINERS_K0S_CANDIDATE_SHA256")
@@ -50,8 +57,12 @@ func (c *k0sCandidate) apply(tuple *qualificationTuple) error {
 	if tuple.Linux.DistributionBinary.Version != stockK0sVersion || tuple.WindowsBinary.Version != stockK0sVersion {
 		return fmt.Errorf("a k0s candidate replaces the stock-declarative %s release, not %s", stockK0sVersion, tuple.Linux.DistributionBinary.Version)
 	}
-	suffix, ok := strings.CutPrefix(c.Version, stockK0sVersion+".appmana.")
-	if !ok || !strings.HasPrefix(c.SourceRevision, suffix) {
+	if c.Release != "" {
+		if c.Version != c.Release || !candidateRelease.MatchString(strings.TrimPrefix(c.Release, stockK0sVersion)) ||
+			!strings.HasPrefix(c.Release, stockK0sVersion) || !candidateRevision.MatchString(c.SourceRevision) {
+			return fmt.Errorf("k0s release %q must be the version %s.appmana.nllb.<n> with a full source revision", c.Release, stockK0sVersion)
+		}
+	} else if suffix, ok := strings.CutPrefix(c.Version, stockK0sVersion+".appmana."); !ok || !strings.HasPrefix(c.SourceRevision, suffix) {
 		return fmt.Errorf("k0s candidate %q must be %s.appmana.<its source revision>", c.Version, stockK0sVersion)
 	}
 	if !candidateSHA256.MatchString(c.LinuxSHA256) || !candidateSHA256.MatchString(c.WindowsSHA256) {

@@ -86,6 +86,44 @@ func TestK0sCandidateInputsAreExplicitAndVerified(t *testing.T) {
 	if _, err := read(map[string]string{"version": valid.Version, "unexpected": "field"}); err == nil {
 		t.Fatal("accepted unknown field")
 	}
+
+	released := valid
+	released.Version, released.Release = stockK0sVersion+".appmana.nllb.6", stockK0sVersion+".appmana.nllb.6"
+	c, err := read(released)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stock := qualificationCandidate("calico-bgp")
+	if err := useStockBGP(&stock); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.apply(&stock); err != nil {
+		t.Fatalf("published release rejected: %v", err)
+	}
+	if stock.Linux.DistributionBinary.Version != released.Version || stock.Linux.DistributionBinary.SourceRevision != source {
+		t.Fatalf("release not pinned: %+v", stock.Linux.DistributionBinary)
+	}
+	for _, change := range []func(*k0sCandidate){
+		func(v *k0sCandidate) { v.Release = stockK0sVersion + ".appmana.nllb.5" },
+		func(v *k0sCandidate) { v.SourceRevision = source[:7] },
+		func(v *k0sCandidate) {
+			v.Version, v.Release = "v1.36.4+k0s.1.appmana.nllb.6", "v1.36.4+k0s.1.appmana.nllb.6"
+		},
+	} {
+		v := released
+		change(&v)
+		c, err := read(v)
+		if err == nil {
+			stock := qualificationCandidate("calico-bgp")
+			if err := useStockBGP(&stock); err != nil {
+				t.Fatal(err)
+			}
+			err = c.apply(&stock)
+		}
+		if err == nil {
+			t.Fatalf("accepted invalid release: %+v", v)
+		}
+	}
 }
 
 func TestImageVolumeWritableEnablesOnlyTheKubeletGate(t *testing.T) {
