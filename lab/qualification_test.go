@@ -337,7 +337,9 @@ func qualifyK0sWindowsNetworkMode(t *testing.T, wan, upgradeBaseline bool, gate 
 		wctx, done := context.WithTimeout(ctx, duration)
 		defer done()
 		for {
-			out, err := node.Commands().Exec(wctx, args...)
+			attemptCtx, attemptDone := context.WithTimeout(wctx, 30*time.Second)
+			out, err := node.Commands().Exec(attemptCtx, args...)
+			attemptDone()
 			if err == nil {
 				return out
 			}
@@ -764,7 +766,7 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		gateCtx, gateDone := context.WithTimeout(ctx, 20*time.Minute)
 		defer gateDone()
 		if gate == aclChurnGate {
-			setProductionIPCooldown(t, linux, run)
+			setProductionIPCooldown(t, ctx, linux, run)
 			enableWindowsFelixDebug(t, ctx, linux)
 		}
 		var stopFelix func() ([]byte, error)

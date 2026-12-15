@@ -337,13 +337,7 @@ func canonicalRule(rule string) string {
 
 // classifyFelixWrites needs Felix at debug level: each "Applying endpoint
 // rules" line is followed by one "Complete set of rules to be applied" line
-// per rule of that write.
-func classifyFelixWrites(gate, felix string) (map[string]map[string]writeClasses, error) {
-	type write struct {
-		at                 time.Time
-		workload, endpoint string
-		rules              []string
-	}
+func parseChurnGatePhases(gate string) ([]time.Time, []string, error) {
 	var phases []time.Time
 	var names []string
 	for _, line := range strings.Split(strings.ReplaceAll(gate, "\r", ""), "\n") {
@@ -351,13 +345,27 @@ func classifyFelixWrites(gate, felix string) (map[string]map[string]writeClasses
 		if len(f) == 3 && f[0] == "PHASE" {
 			at, err := time.Parse(overlapTimeLayout, f[2])
 			if err != nil {
-				return nil, fmt.Errorf("phase line %q: %w", line, err)
+				return nil, nil, fmt.Errorf("phase line %q: %w", line, err)
 			}
 			phases, names = append(phases, at), append(names, f[1])
 		}
 	}
 	if len(names) != 3 || names[0] != "quiet" || names[1] != "churn" || names[2] != "end" {
-		return nil, fmt.Errorf("churn gate did not mark its quiet, churn and end phases: %v", names)
+		return nil, nil, fmt.Errorf("churn gate did not mark its quiet, churn and end phases: %v", names)
+	}
+	return phases, names, nil
+}
+
+// per rule of that write.
+func classifyFelixWrites(gate, felix string) (map[string]map[string]writeClasses, error) {
+	type write struct {
+		at                 time.Time
+		workload, endpoint string
+		rules              []string
+	}
+	phases, names, err := parseChurnGatePhases(gate)
+	if err != nil {
+		return nil, err
 	}
 	field := func(line, key string) string {
 		_, rest, ok := strings.Cut(line, key)
@@ -447,6 +455,9 @@ func setPolicyHoldFor(method string) string {
 	if api, ok := strings.CutPrefix(method, "setpolicy-members/"); ok {
 		return "setpolicy-hold/" + api
 	}
+	if api, ok := strings.CutPrefix(method, "setpolicy-members-v4/"); ok {
+		return "setpolicy-hold-v4/" + api
+	}
 	return ""
 }
 
@@ -474,4 +485,29 @@ func setPolicyHoldControl(r map[string]reach) error {
 		return fmt.Errorf("set membership was not enforced (%+v)", r)
 	}
 	return nil
+}
+
+// countFelixSetPolicyUpdates counts HCN SetPolicy batch updates logged by
+// Windows Felix ("Updating HCN SetPolicies") inside the quiet and churn phases.
+func countFelixSetPolicyUpdates(gate, felix string) (map[string]int, error) {
+	phases, names, err := parseChurnGatePhases(gate)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{"quiet": 0, "churn": 0}
+	for _, line := range strings.Split(strings.ReplaceAll(felix, "\r", ""), "\n") {
+		if !strings.Contains(line, " Updating HCN SetPolicies ") {
+			continue
+		}
+		at, err := time.Parse("2006-01-02 15:04:05.000", line[:min(23, len(line))])
+		if err != nil {
+			return nil, fmt.Errorf("felix SetPolicy line %q: %w", line, err)
+		}
+		for i := 0; i < 2; i++ {
+			if !at.Before(phases[i]) && at.Before(phases[i+1]) {
+				out[names[i]]++
+			}
+		}
+	}
+	return out, nil
 }

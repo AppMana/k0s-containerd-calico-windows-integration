@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -138,4 +139,199 @@ func setHold(p *setProbe, hold time.Duration) {
 	phase("new")
 	time.Sleep(hold)
 	phase("done")
+}
+
+func rawSetModify(network *hcn.HostComputeNetwork, reqType hcn.RequestType, rawSettings ...string) error {
+	var req struct {
+		Policies []networkPolicy
+	}
+	for _, s := range rawSettings {
+		req.Policies = append(req.Policies, networkPolicy{Type: "SetPolicy", Settings: json.RawMessage(s)})
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	return network.ModifyNetworkSettings(&hcn.ModifyNetworkSettingRequest{
+		ResourceType: hcn.NetworkResourceTypePolicy,
+		RequestType:  reqType,
+		Settings:     body,
+	})
+}
+
+func diagnoseSetPolicy(network *hcn.HostComputeNetwork, endpoint string, acls []hcsshim.ACLPolicy, v variation) {
+	globals, err := hcn.GetGlobals()
+	if err != nil {
+		fmt.Printf("SETPOLICY_DIAG globals_err=%v\n", err)
+		return
+	}
+	supported := hcn.GetSupportedFeatures()
+	var netPolTypes []string
+	for _, np := range network.Policies {
+		netPolTypes = append(netPolTypes, string(np.Type))
+	}
+	fmt.Printf("SETPOLICY_DIAG hns_version=%d.%d set_policy=%v acl_rule_id=%v net_type=%s net_flags=%d existing_net_policies=%s\n",
+		globals.Version.Major, globals.Version.Minor, supported.SetPolicy, supported.Acl.AclRuleId,
+		network.Type, network.Flags, strings.Join(netPolTypes, ","))
+
+	tryRaw := func(label, addJSON, updateJSON string, aclRefID string) {
+		addErr := rawSetModify(network, hcn.RequestTypeAdd, addJSON)
+		if addErr != nil {
+			fmt.Printf("SETPOLICY_DIAG case=%s add=ERR(%v)\n", label, addErr)
+			return
+		}
+		refStatus := "skip"
+		if aclRefID != "" {
+			refACLs := referencingACLs(acls, v.index, aclRefID, "")
+			if err := v2Apply(endpoint, hcn.RequestTypeUpdate, settings(refACLs)); err != nil {
+				refStatus = fmt.Sprintf("v2_ERR(%v)", err)
+			} else if err := v1Apply(endpoint, refACLs); err != nil {
+				refStatus = fmt.Sprintf("v2_OK_v1_ERR(%v)", err)
+			} else {
+				refStatus = "v2_OK_v1_OK"
+			}
+		}
+		updStatus := "skip"
+		if updateJSON != "" {
+			if err := rawSetModify(network, hcn.RequestTypeUpdate, updateJSON); err != nil {
+				updStatus = fmt.Sprintf("ERR(%v)", err)
+			} else {
+				updStatus = "OK"
+			}
+		}
+		if aclRefID != "" {
+			_ = v2Apply(endpoint, hcn.RequestTypeUpdate, settings(acls))
+			_ = v1Apply(endpoint, acls)
+		}
+		remErr := rawSetModify(network, hcn.RequestTypeRemove, addJSON)
+		remStatus := "OK"
+		if remErr != nil {
+			remStatus = fmt.Sprintf("ERR(%v)", remErr)
+		}
+		fmt.Printf("SETPOLICY_DIAG case=%s add=OK acl_ref=%s update=%s remove=%s\n", label, refStatus, updStatus, remStatus)
+	}
+
+	tryRaw("v4_policytype_bare",
+		`{"Id":"calico-diag-v4","Name":"calico-diag-v4","PolicyType":"IPSET","Values":"192.0.2.1,203.0.113.1"}`,
+		`{"Id":"calico-diag-v4","Name":"calico-diag-v4","PolicyType":"IPSET","Values":"192.0.2.1,203.0.113.1,203.0.113.2"}`,
+		"calico-diag-v4")
+	tryRaw("v4_legacy_type_key",
+		`{"Id":"calico-diag-leg","Name":"calico-diag-leg","Type":"IPSET","Values":"192.0.2.1"}`,
+		"", "")
+	tryRaw("v4_uuid36_id",
+		`{"Id":"6a7cd0de-4f37-4c4f-9d77-4a4c1bd51e57","Name":"acl-rewrite-probe","PolicyType":"IPSET","Values":"192.0.2.2"}`,
+		"", "6a7cd0de-4f37-4c4f-9d77-4a4c1bd51e57")
+	tryRaw("v4_cidr_prefix",
+		`{"Id":"calico-diag-cidr","Name":"calico-diag-cidr","PolicyType":"IPSET","Values":"192.0.2.1,198.51.100.0/24"}`,
+		"", "calico-diag-cidr")
+	tryRaw("v4_cidr_slash32",
+		`{"Id":"calico-diag-s32","Name":"calico-diag-s32","PolicyType":"IPSET","Values":"192.0.2.1/32,198.51.100.0/24"}`,
+		"", "calico-diag-s32")
+	tryRaw("v4_empty_values",
+		`{"Id":"calico-diag-empty","Name":"calico-diag-empty","PolicyType":"IPSET","Values":""}`,
+		`{"Id":"calico-diag-empty","Name":"calico-diag-empty","PolicyType":"IPSET","Values":"192.0.2.1"}`,
+		"calico-diag-empty")
+	tryRaw("v6_policytype_bare",
+		`{"Id":"calico-diag-v6","Name":"calico-diag-v6","PolicyType":"IPSET","Values":"2001:db8:ac1::1,2001:db8:ac1::2"}`,
+		`{"Id":"calico-diag-v6","Name":"calico-diag-v6","PolicyType":"IPSET","Values":"2001:db8:ac1::1"}`,
+		"calico-diag-v6")
+	tryRaw("v6_cidr_prefix",
+		`{"Id":"calico-diag-v6c","Name":"calico-diag-v6c","PolicyType":"IPSET","Values":"2001:db8:ac1::/64"}`,
+		"", "calico-diag-v6c")
+
+	// Test multiple sets on a single ACL rule (comma-separated vs NESTEDIPSET).
+	sA := `{"Id":"calico-diag-a","Name":"calico-diag-a","PolicyType":"IPSET","Values":"192.0.2.1"}`
+	sB := `{"Id":"calico-diag-b","Name":"calico-diag-b","PolicyType":"IPSET","Values":"203.0.113.1"}`
+	if err := rawSetModify(network, hcn.RequestTypeAdd, sA, sB); err != nil {
+		fmt.Printf("SETPOLICY_DIAG case=multi_set_pair add=ERR(%v)\n", err)
+	} else {
+		commaACLs := referencingACLs(acls, v.index, "calico-diag-a,calico-diag-b", "")
+		commaStatus := "OK"
+		if err := v2Apply(endpoint, hcn.RequestTypeUpdate, settings(commaACLs)); err != nil {
+			commaStatus = fmt.Sprintf("ERR(%v)", err)
+		}
+		_ = v2Apply(endpoint, hcn.RequestTypeUpdate, settings(acls))
+		_ = v1Apply(endpoint, acls)
+		fmt.Printf("SETPOLICY_DIAG case=multi_set_comma_acl acl_ref=%s\n", commaStatus)
+
+		nestedJSON := `{"Id":"calico-diag-nest","Name":"calico-diag-nest","PolicyType":"NESTEDIPSET","Values":"calico-diag-a,calico-diag-b"}`
+		if err := rawSetModify(network, hcn.RequestTypeAdd, nestedJSON); err != nil {
+			fmt.Printf("SETPOLICY_DIAG case=nested_ipset add=ERR(%v)\n", err)
+		} else {
+			nestACLs := referencingACLs(acls, v.index, "calico-diag-nest", "")
+			nestStatus := "v2_OK"
+			if err := v2Apply(endpoint, hcn.RequestTypeUpdate, settings(nestACLs)); err != nil {
+				nestStatus = fmt.Sprintf("v2_ERR(%v)", err)
+			} else if err := v1Apply(endpoint, nestACLs); err != nil {
+				nestStatus = fmt.Sprintf("v2_OK_v1_ERR(%v)", err)
+			} else {
+				nestStatus = "v2_OK_v1_OK"
+			}
+			_ = v2Apply(endpoint, hcn.RequestTypeUpdate, settings(acls))
+			_ = v1Apply(endpoint, acls)
+			_ = rawSetModify(network, hcn.RequestTypeRemove, nestedJSON)
+			fmt.Printf("SETPOLICY_DIAG case=nested_ipset add=OK acl_ref=%s\n", nestStatus)
+		}
+		_ = rawSetModify(network, hcn.RequestTypeRemove, sA, sB)
+	}
+}
+
+func runIngressSetHold(network *hcn.HostComputeNetwork, endpoint string, acls []hcsshim.ACLPolicy, peerCIDR, field, port string, hold time.Duration, restore *func()) error {
+	peer, _, err := member(peerCIDR)
+	if err != nil {
+		return err
+	}
+	const ingSetID = "calico-diag-ing"
+	baseJSON := fmt.Sprintf(`{"Id":%q,"Name":%q,"PolicyType":"IPSET","Values":"203.0.113.1"}`, ingSetID, ingSetID)
+	withPeerJSON := fmt.Sprintf(`{"Id":%q,"Name":%q,"PolicyType":"IPSET","Values":"203.0.113.1,%s"}`, ingSetID, ingSetID, peer)
+	if err := rawSetModify(network, hcn.RequestTypeAdd, baseJSON); err != nil {
+		return fmt.Errorf("create ingress SetPolicy: %w", err)
+	}
+	prev := *restore
+	*restore = func() {
+		prev()
+		_ = rawSetModify(network, hcn.RequestTypeRemove, baseJSON)
+	}
+	allowRule := hcn.AclPolicySetting{
+		Protocols:  "6",
+		Action:     hcn.ActionTypeAllow,
+		Direction:  hcn.DirectionTypeIn,
+		LocalPorts: port,
+		RuleType:   hcn.RuleTypeSwitch,
+		Priority:   200,
+	}
+	if field == "LocalAddresses" {
+		allowRule.LocalAddresses = ingSetID
+	} else {
+		allowRule.RemoteAddresses = ingSetID
+	}
+	blockRule := hcn.AclPolicySetting{
+		Protocols:  "6",
+		Action:     hcn.ActionTypeBlock,
+		Direction:  hcn.DirectionTypeIn,
+		LocalPorts: port,
+		RuleType:   hcn.RuleTypeSwitch,
+		Priority:   201,
+	}
+	combined := append([]hcn.AclPolicySetting{allowRule, blockRule}, settings(acls)...)
+	if err := v2Apply(endpoint, hcn.RequestTypeUpdate, combined); err != nil {
+		return fmt.Errorf("apply ingress SetPolicy ACL (%s): %w", field, err)
+	}
+	phase := func(name string) {
+		fmt.Printf("PHASE %s %s\n", name, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	phase("old")
+	time.Sleep(hold)
+	if err := rawSetModify(network, hcn.RequestTypeUpdate, withPeerJSON); err != nil {
+		return fmt.Errorf("update ingress SetPolicy (+peer): %w", err)
+	}
+	phase("overlap")
+	time.Sleep(hold)
+	if err := rawSetModify(network, hcn.RequestTypeUpdate, baseJSON); err != nil {
+		return fmt.Errorf("update ingress SetPolicy (-peer): %w", err)
+	}
+	phase("new")
+	time.Sleep(hold)
+	phase("done")
+	return nil
 }

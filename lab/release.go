@@ -11,7 +11,7 @@ import (
 
 // The deployment utility and live fixture consume the same reviewed release.
 // Updating this selection does not claim that the selected images passed a lab.
-const qualificationReleasePath = "../sources/calico/windows-adapter/releases/k0s-1.37.2-calico-3.33.0-f7ce59c.json"
+const qualificationReleasePath = "../sources/calico/windows-adapter/releases/k0s-1.37.2-calico-3.33.1-e495583.json"
 
 var qualificationNetworkRelease = loadQualificationRelease()
 

@@ -26,14 +26,21 @@ var (
 	padV6 = netip.MustParseAddr("2001:db8:ac1::")
 )
 
-// parseSetMethod splits "setpolicy-members/v2" into the method and the API
-// that writes the set-referencing ACLs.
+// parseSetMethod splits "setpolicy-members/v2" (or "setpolicy-members-v4/v2",
+// "setpolicy-ingress/LocalAddresses") into the method kind and suffix.
 func parseSetMethod(method string) (kind, api string, ok bool) {
 	kind, api, found := strings.Cut(method, "/")
-	if !found || (kind != "setpolicy-members" && kind != "setpolicy-hold") || (api != "v1" && api != "v2") {
+	if !found {
 		return "", "", false
 	}
-	return kind, api, true
+	if kind == "setpolicy-ingress" && (api == "LocalAddresses" || api == "RemoteAddresses") {
+		return kind, api, true
+	}
+	if (kind == "setpolicy-members" || kind == "setpolicy-hold" ||
+		kind == "setpolicy-members-v4" || kind == "setpolicy-hold-v4") && (api == "v1" || api == "v2") {
+		return kind, api, true
+	}
+	return "", "", false
 }
 
 type families struct{ v4, v6 bool }

@@ -14,10 +14,11 @@ svc=svc-hc-linux-echo
 backend=$(kubectl get pod hc-linux -o jsonpath='{.status.podIP}')
 
 finish() {
+  kubectl label pod hc-linux acl-peer- acl-svc- --ignore-not-found >/dev/null 2>&1 || true
   kubectl delete globalnetworkpolicies.crd.projectcalico.org "$policy" --ignore-not-found
   kubectl delete namespace acl-churn --ignore-not-found --wait=false
-  kubectl delete svc "$svc" --ignore-not-found
-  kubectl exec hc-linux -- sh -c '[ -f /tmp/acl-churn-echo.pid ] && kill "$(cat /tmp/acl-churn-echo.pid)"; rm -f /tmp/acl-churn-echo.pid' || true
+  kubectl delete svc "$svc" svc-hc-linux-svcpeer --ignore-not-found
+  kubectl exec hc-linux -- sh -c 'for p in /tmp/acl-churn-echo.pid /tmp/acl-churn-9004.pid; do [ -f "$p" ] && kill "$(cat "$p")" || true; rm -f "$p"; done' || true
 }
 trap finish EXIT
 
@@ -134,14 +135,19 @@ run_probes() {
 }
 
 # PHASE lines bound the phases for counting Felix's ACL writes afterwards.
+# Separate phase markers from pre/post policy mutations by 5 s to absorb any
+# Linux-vs-Windows VM guest clock offset.
 phase() { echo "PHASE $1 $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"; }
+sleep 5
 phase quiet
 run_probes quiet
 quiet_failures=$failures
 phase churn
 run_probes churn
 churn_failures=$failures
+sleep 5
 phase end
+sleep 5
 if ((quiet_failures != 0)); then
   echo "established connections failed without churn; the lab is not a valid baseline" >&2
   exit 1
@@ -150,4 +156,128 @@ if ((churn_failures != 0)); then
   echo "IP set churn broke $churn_failures established-connection round trips" >&2
   exit 1
 fi
+
+# Verify live HCN SetPolicy VFP enforcement across dynamic Egress selector,
+# Ingress selector, empty IP sets, and services: (DstIpPortSetIds) peers.
+win_ip=$(kubectl get pod hc-windows -o jsonpath='{.status.podIP}')
+kubectl exec hc-linux -- sh -ec '
+  socat TCP4-LISTEN:9004,reuseaddr,fork EXEC:/bin/cat </dev/null >/tmp/acl-churn-9004.log 2>&1 &
+  echo $! >/tmp/acl-churn-9004.pid'
+
+kubectl exec hc-windows -- powershell.exe -NoProfile -NonInteractive -Command '
+  $l = [Net.Sockets.TcpListener]::new([IPAddress]::Any, 9005)
+  $l.Start()
+  $deadline = [DateTime]::UtcNow.AddSeconds(75)
+  try {
+    while ([DateTime]::UtcNow -lt $deadline) {
+      if ($l.Pending()) { $c = $l.AcceptTcpClient(); $c.Close() } else { Start-Sleep -Milliseconds 25 }
+    }
+  } finally { $l.Stop() }
+' >/tmp/acl-churn-win9005.log 2>&1 &
+win_listen_pid=$!
+
+win_try_9004() {
+  kubectl exec hc-windows -- powershell.exe -NoProfile -NonInteractive -Command "
+    \$c = New-Object Net.Sockets.TcpClient
+    try {
+      \$ar = \$c.BeginConnect('$backend', 9004, \$null, \$null)
+      if (\$ar.AsyncWaitHandle.WaitOne(800)) { \$c.EndConnect(\$ar); 'ALLOW' } else { 'DENY' }
+    } catch { 'DENY' } finally { \$c.Close() }" | tr -d '\r\n'
+}
+
+linux_try_9005() {
+  kubectl exec hc-linux -- python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.8)
+try:
+    s.connect(('$win_ip', 9005))
+    print('ALLOW', end='')
+except Exception:
+    print('DENY', end='')
+finally:
+    s.close()
+"
+}
+
+wait_expect() {
+  local desc=$1 fn=$2 want=$3 got=""
+  for _ in $(seq 1 25); do
+    got=$($fn)
+    if [[ $got == "$want" ]]; then
+      echo "ENFORCE_OK $desc=$got"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ENFORCE_FAIL $desc got=$got want=$want" >&2
+  exit 1
+}
+
+cat <<YAML | kubectl apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: svc-hc-linux-svcpeer
+spec:
+  selector: {acl-svc: allow}
+  ports:
+  - {name: peer, port: 9004, targetPort: 9004, protocol: TCP}
+---
+apiVersion: crd.projectcalico.org/v1
+kind: GlobalNetworkPolicy
+metadata:
+  name: $policy
+spec:
+  selector: app == 'hc-windows'
+  order: 850
+  types: [Ingress, Egress]
+  ingress:
+  - action: Allow
+    protocol: TCP
+    source:
+      selector: acl-peer == 'allow-ingress'
+    destination:
+      ports: [9005]
+  - action: Deny
+    protocol: TCP
+    destination:
+      ports: [9005]
+  - action: Allow
+  egress:
+  - action: Allow
+    protocol: TCP
+    destination:
+      selector: acl-peer == 'allow-egress'
+      ports: [9004]
+  - action: Allow
+    destination:
+      services:
+        name: svc-hc-linux-svcpeer
+        namespace: default
+  - action: Deny
+    protocol: TCP
+    destination:
+      ports: [9004]
+  - action: Allow
+YAML
+
+wait_expect "egress_empty_deny" win_try_9004 DENY
+kubectl label pod hc-linux acl-peer=allow-egress --overwrite >/dev/null
+wait_expect "egress_selector_allow" win_try_9004 ALLOW
+kubectl label pod hc-linux acl-peer- >/dev/null
+wait_expect "egress_selector_revoke_deny" win_try_9004 DENY
+
+wait_expect "ingress_empty_deny" linux_try_9005 DENY
+kubectl label pod hc-linux acl-peer=allow-ingress --overwrite >/dev/null
+wait_expect "ingress_selector_allow" linux_try_9005 ALLOW
+kubectl label pod hc-linux acl-peer- >/dev/null
+wait_expect "ingress_selector_revoke_deny" linux_try_9005 DENY
+
+kubectl label pod hc-linux acl-svc=allow --overwrite >/dev/null
+wait_expect "egress_services_allow" win_try_9004 ALLOW
+kubectl label pod hc-linux acl-svc- >/dev/null
+wait_expect "egress_services_revoke_deny" win_try_9004 DENY
+
+kill "$win_listen_pid" >/dev/null 2>&1 || true
 echo WINDOWS_ACL_CHURN_OK

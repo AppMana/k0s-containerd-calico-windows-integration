@@ -56,11 +56,12 @@ const (
 
 func main() {
 	ip := flag.String("ip", "", "workload IPv4 address of the endpoint")
-	method := flag.String("method", "", "v1-same, v1-changed, v2-update, v2-add-remove, v2-additions-only, setpolicy-members/v1, setpolicy-members/v2, setpolicy-hold/v1, setpolicy-hold/v2 or overlap-hold")
+	method := flag.String("method", "", "v1-same, v1-changed, v2-update, v2-add-remove, v2-additions-only, setpolicy-diagnose, setpolicy-ingress/{LocalAddresses,RemoteAddresses}, setpolicy-members[-v4]/{v1,v2}, setpolicy-hold[-v4]/{v1,v2} or overlap-hold")
 	count := flag.Int("count", 60, "rewrites to perform")
 	interval := flag.Duration("interval", 3*time.Second, "time between rewrites")
 	varyPort := flag.String("vary-port", "", "remote port of the outbound allow rule whose peer alternates")
 	varyAddress := flag.String("vary-address", "", "peer CIDR added to and removed from that rule")
+	ingressPort := flag.String("ingress-port", "9003", "local TCP port used by setpolicy-ingress")
 	from := flag.String("from", "removal", "overlap-hold: removal (old set allows the peer) or addition (new set allows it)")
 	placement := flag.String("placement", "ahead", "overlap-hold: the new set's band relative to the old set, ahead or behind")
 	hold := flag.Duration("hold", 15*time.Second, "overlap-hold and setpolicy-hold: time spent in each phase")
@@ -116,11 +117,24 @@ func main() {
 		overlapHold(endpoint.Id, v, a, b, *from, *placement, *hold)
 		return
 	}
+	if *method == "setpolicy-diagnose" {
+		diagnoseSetPolicy(network, endpoint.Id, acls, v)
+		return
+	}
 	var sets *setProbe
 	if kind, api, ok := parseSetMethod(*method); ok {
+		if kind == "setpolicy-ingress" {
+			if err := runIngressSetHold(network, endpoint.Id, acls, v.address, api, *ingressPort, *hold, &restore); err != nil {
+				fatal(err)
+			}
+			return
+		}
 		f, err := parseFamilies(*setFamilies)
 		if err != nil {
 			fatal(err)
+		}
+		if strings.HasSuffix(kind, "-v4") {
+			f = families{v4: true, v6: false}
 		}
 		sets, err = installSets(network, endpoint.Id, acls, v, f, *setSize, api)
 		if err != nil {
@@ -133,7 +147,7 @@ func main() {
 			prev()
 			sets.remove()
 		}
-		if kind == "setpolicy-hold" {
+		if kind == "setpolicy-hold" || kind == "setpolicy-hold-v4" {
 			setHold(sets, *hold)
 			return
 		}

@@ -179,10 +179,11 @@ func TestACLRewriteDefaultsCompareSetPolicyMembersAgainstTheFelixWrite(t *testin
 
 func TestSetPolicyHoldFollowsItsMembersMethod(t *testing.T) {
 	for method, want := range map[string]string{
-		"setpolicy-members/v1": "setpolicy-hold/v1",
-		"setpolicy-members/v2": "setpolicy-hold/v2",
-		"v1-changed":           "",
-		"v2-update":            "",
+		"setpolicy-members/v1":    "setpolicy-hold/v1",
+		"setpolicy-members/v2":    "setpolicy-hold/v2",
+		"setpolicy-members-v4/v2": "setpolicy-hold-v4/v2",
+		"v1-changed":              "",
+		"v2-update":               "",
 	} {
 		if got := setPolicyHoldFor(method); got != want {
 			t.Errorf("setPolicyHoldFor(%q) = %q, want %q", method, got, want)
@@ -226,5 +227,25 @@ func TestSetPolicyHoldControlNeedsMembershipEnforced(t *testing.T) {
 		if err := setPolicyHoldControl(r); err == nil {
 			t.Errorf("%s: accepted %+v", name, r)
 		}
+	}
+}
+
+func TestCountFelixSetPolicyUpdatesByPhase(t *testing.T) {
+	gate := strings.Join([]string{
+		"PHASE quiet 2026-12-14T23:00:00.000Z",
+		"PHASE churn 2026-12-14T23:03:00.000Z",
+		"PHASE end 2026-12-14T23:06:00.000Z",
+	}, "\n")
+	felix := strings.Join([]string{
+		`2026-12-14 22:59:59.500 [INFO][1] endpoint_mgr.go 170: Adding HCN SetPolicies count=2 network="Calico"`,
+		`2026-12-14 23:03:04.120 [INFO][1] setpolicy_mgr.go 175: Updating HCN SetPolicies count=1 network="Calico"`,
+		`2026-12-14 23:03:08.450 [INFO][1] setpolicy_mgr.go 175: Updating HCN SetPolicies count=1 network="Calico"`,
+	}, "\n")
+	got, err := countFelixSetPolicyUpdates(gate, felix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["quiet"] != 0 || got["churn"] != 2 {
+		t.Fatalf("got %+v, want quiet=0 churn=2", got)
 	}
 }
