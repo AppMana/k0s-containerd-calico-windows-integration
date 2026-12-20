@@ -900,6 +900,13 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 			// Prefix replacement or crash recovery can rebind HNS after the
 			// earlier WAN checks. Direct LAN consumer success does not prove
 			// the ToR learned the new prefixes or can still reach the pods.
+			// After a hard Windows crash, IPv6 mesh readback can complete
+			// before node-service.ps1's 30s Invoke-BgpPeerReconnectIfNeeded
+			// cycle finishes reconnecting passive IPv4 BGP peers and
+			// installing remote pod routes into ActiveStore.
+			wait(windows, 2*time.Minute, psArgs(`if((Get-Service RemoteAccess).Status -ne 'Running'){throw 'RemoteAccess not running'}
+$peers=@(Get-BgpPeer); if($peers.Count -eq 0 -or @($peers | Where-Object { $_.ConnectivityStatus -ne 'Connected' }).Count -gt 0){throw 'BGP peers still converging'}
+if(@(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -like '10.244.*' -and $_.NextHop -ne '0.0.0.0' }).Count -eq 0){throw 'remote IPv4 pod route not yet installed'}`)...)
 			wait(linux, 5*time.Minute, "k0s", "kubectl", "wait", "--for=condition=Ready", "pod/hc-linux", "pod/hc-windows", "--timeout=10s")
 			health("post-consumer WAN convergence", true)
 			verifyToR()
