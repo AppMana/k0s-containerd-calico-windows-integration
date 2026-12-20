@@ -77,8 +77,8 @@ func stockBGPAdapterArgs() []string {
 
 // The stock lane follows the release lock's Kubernetes version. The patched
 // generator lane keeps the last k0s fork build, which predates it.
-const stockK0sKubernetesVersion = "1.37.2"
-const stockK0sVersion = "v" + stockK0sKubernetesVersion + "+k0s.1"
+const stockK0sKubernetesVersion = "1.37.4"
+const stockK0sVersion = "v" + stockK0sKubernetesVersion + "+k0s.0"
 
 func useStockBGP(tuple *qualificationTuple) error {
 	if tuple.Linux.CNI != matrix.CNICalicoBGP {
@@ -89,10 +89,10 @@ func useStockBGP(tuple *qualificationTuple) error {
 		return err
 	}
 	// Upstream release binaries: the tag's commit and its sha256sums.txt.
-	const source = "d65558bb77e540ba723067243235b0d0a396b187"
+	const source = "b3d4778e59ab95044e73813160c9e1fa53f3cc48"
 	tuple.Linux.KubernetesVersion = stockK0sKubernetesVersion
-	tuple.Linux.DistributionBinary = matrix.ArtifactPin{Version: stockK0sVersion, SHA256: "4770cf89ff45e43292819f6e3a02a25a453bc750c777f6f7ad2de335f3f41df5", SourceRevision: source}
-	tuple.WindowsBinary = matrix.ArtifactPin{Version: stockK0sVersion, SHA256: "11e1b352148db2eeec5684156ef303aca8044b7048fd4be6753a9413f6ab9508", SourceRevision: source}
+	tuple.Linux.DistributionBinary = matrix.ArtifactPin{Version: stockK0sVersion, SHA256: "db366ea4f8b0a36e1e55f64d76e5a42f2f33ac4c4e419e9811060ea420121cb4", SourceRevision: source}
+	tuple.WindowsBinary = matrix.ArtifactPin{Version: stockK0sVersion, SHA256: "6082e3f98a46d8252e6394ba2caa063be0e65ac05dace53754aa749d81376737", SourceRevision: source}
 	tuple.Linux.WindowsBGP.GeneratorSourceRevision = ""
 	tuple.Linux.WindowsBGP.DeclarativeManifests = &matrix.ArtifactPin{Version: "windows-bgp-3.32.2", SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), SourceRevision: "1888fea1c4dcc5519b85c1e0d43fdb3029b29898"}
 	return tuple.Linux.WindowsBGP.VerifyDeclarativeManifests(data)

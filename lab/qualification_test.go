@@ -504,11 +504,11 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 		return &native.ImageSpec{Image: repo, Version: "pinned@sha256:" + digest}
 	}
 	images := &native.ClusterImages{DefaultPullPolicy: "Never",
-		// k0s v1.37.2+k0s.1 defaults for pause and CoreDNS, as their
+		// k0s v1.37.4+k0s.0 defaults for pause and CoreDNS, as their
 		// linux/amd64 and Windows Server 2022 members. The Calico and
 		// kube-proxy images come from the release lock.
 		Pause:   image("quay.io/k0sproject/pause", "3fd84d58de3c3c61df545c1597fb76427a014a60778538225776e619214e8e90"),
-		CoreDNS: image("quay.io/k0sproject/coredns", "0ddab76bb73fd71311482fa40b77c67b7d4f4630b5538fe6702062c797dd08dd"),
+		CoreDNS: image("quay.io/k0sproject/coredns", "dea9a8742b34c8ef2e06347175f5dc14596b714a85e9d4d44131197667e6f2b4"),
 		Windows: &native.WindowsImageSpec{Pause: image("registry.k8s.io/pause", "fdc4b10480e0e8e97829b075ff7649b4ffadae1c97d35e608212dc526b82d4d0")},
 	}
 	if err := applyQualificationImages(images); err != nil {

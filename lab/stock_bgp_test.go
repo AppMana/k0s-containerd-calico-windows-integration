@@ -61,10 +61,10 @@ func TestStockBGPSelectionUsesStockBytesAndSeparateOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tuple.Linux.DistributionBinary.Version != "v1.37.2+k0s.1" || tuple.WindowsBinary.Version != "v1.37.2+k0s.1" {
+	if tuple.Linux.DistributionBinary.Version != "v1.37.4+k0s.0" || tuple.WindowsBinary.Version != "v1.37.4+k0s.0" {
 		t.Fatal("stock mode selected patched binaries")
 	}
-	if tuple.Linux.DistributionBinary.SHA256 != "4770cf89ff45e43292819f6e3a02a25a453bc750c777f6f7ad2de335f3f41df5" || tuple.WindowsBinary.SHA256 != "11e1b352148db2eeec5684156ef303aca8044b7048fd4be6753a9413f6ab9508" {
+	if tuple.Linux.DistributionBinary.SHA256 != "db366ea4f8b0a36e1e55f64d76e5a42f2f33ac4c4e419e9811060ea420121cb4" || tuple.WindowsBinary.SHA256 != "6082e3f98a46d8252e6394ba2caa063be0e65ac05dace53754aa749d81376737" {
 		t.Fatal("stock binaries are not the upstream release checksums")
 	}
 	if "v"+tuple.Linux.KubernetesVersion != qualificationNetworkRelease.KubernetesVersion {
