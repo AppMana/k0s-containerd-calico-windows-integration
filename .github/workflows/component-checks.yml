@@ -17,18 +17,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
           Import-Module Pester -RequiredVersion 5.7.1
-          Invoke-Pester -Path lab/runtime_workload_upgrade.Tests.ps1 -Output Detailed -CI
+          Invoke-Pester -Path lab/runtime_workload_upgrade.Tests.ps1,lab/rras-prerequisites.Tests.ps1 -Output Detailed -CI
   probe-contracts:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1 sources/calico sources/labcontainers
+      - name: Install offline-media inspection tools
+        run: sudo apt-get update && sudo apt-get install -y xorriso genisoimage
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: false
       - run: go test -race ./cmd/... ./internal/... -count=1 -timeout=2m
       # Compile the native SDK fixture; execution requires the isolated KVM host.
-      - run: go -C lab test ./... -count=1
+      - run: go -C lab test -race ./... -count=1
       - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go -C lab build -o "$RUNNER_TEMP/prefix-runtime.exe" ./cmd/prefix-runtime
       - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/prefix-workload.exe" ./cmd/prefix-workload
       - run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/prefix-workload" ./cmd/prefix-workload

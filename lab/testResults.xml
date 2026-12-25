@@ -1,0 +1,26 @@
+﻿<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<test-results xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="nunit_schema_2.5.xsd" name="Pester" total="9" errors="0" failures="0" not-run="0" inconclusive="0" ignored="0" skipped="0" invalid="0" date="2026-12-05" time="16:21:45">
+  <environment user="administrator" machine-name="appmana-001" clr-version="10.0.11" os-version="6.17.0-40-generic" user-domain="" cwd="/home/administrator/Documents/worktrees-integration-writable-image-volume/lab" nunit-version="2.5.8.0" platform="Linux" />
+  <culture-info current-culture="en-US" current-uiculture="en-US" />
+  <test-suite type="TestFixture" name="Pester" executed="True" result="Success" success="True" time="1.5841" asserts="0" description="Pester">
+    <results>
+      <test-suite type="TestFixture" name="/home/administrator/Documents/worktrees-integration-writable-image-volume/lab/rras-prerequisites.Tests.ps1" executed="True" result="Success" success="True" time="1.5841" asserts="0" description="/home/administrator/Documents/worktrees-integration-writable-image-volume/lab/rras-prerequisites.Tests.ps1">
+        <results>
+          <test-suite type="TestFixture" name="RRAS explicit offline prerequisites" executed="True" result="Success" success="True" time="1.2964" asserts="0" description="RRAS explicit offline prerequisites">
+            <results>
+              <test-case description="verifies prepared prerequisites without mutation" name="RRAS explicit offline prerequisites.verifies prepared prerequisites without mutation" time="0.4294" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses missing features in verify mode" name="RRAS explicit offline prerequisites.refuses missing features in verify mode" time="0.0875" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses removed offline payloads before installation" name="RRAS explicit offline prerequisites.refuses removed offline payloads before installation" time="0.0672" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="uses local validated mappings and requires caller reboot when DISM requests it" name="RRAS explicit offline prerequisites.uses local validated mappings and requires caller reboot when DISM requests it" time="0.1142" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="does not swallow servicing errors" name="RRAS explicit offline prerequisites.does not swallow servicing errors" time="0.069" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses unconfigured routing in verify mode" name="RRAS explicit offline prerequisites.refuses unconfigured routing in verify mode" time="0.0923" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="refuses stopped RRAS in verify mode" name="RRAS explicit offline prerequisites.refuses stopped RRAS in verify mode" time="0.0859" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="requests reboot after setting forwarding without claiming readiness" name="RRAS explicit offline prerequisites.requests reboot after setting forwarding without claiming readiness" time="0.1398" asserts="0" success="True" result="Success" executed="True" />
+              <test-case description="prepares RoutingOnly and verifies the resulting service" name="RRAS explicit offline prerequisites.prepares RoutingOnly and verifies the resulting service" time="0.1804" asserts="0" success="True" result="Success" executed="True" />
+            </results>
+          </test-suite>
+        </results>
+      </test-suite>
+    </results>
+  </test-suite>
+</test-results>
