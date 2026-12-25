@@ -170,3 +170,32 @@ func TestVHDXSetupFlushesTheBaseBeforeTheGate(t *testing.T) {
 		t.Fatal("the vhdx setup does not flush C: after detaching the base and report how long it took")
 	}
 }
+
+func TestWindowsImageImportFlushesVolumeCache(t *testing.T) {
+	s := imageVolumeWindowsImageScript([]string{"ctr.exe"}, "windows")
+	rm, flush := strings.Index(s, "Remove-Item -Force $archive"), strings.Index(s, "Write-VolumeCache -DriveLetter C")
+	if rm < 0 || flush < rm || !strings.Contains(s[flush:], "IV_IMPORT_FLUSH_US") {
+		t.Fatal("windows image import does not flush C: before reporting post-import free space")
+	}
+}
+
+func TestQuiesceGateWindowsToleratesPeriodicBursts(t *testing.T) {
+	s := imageVolumeQuiesce.windowsScript(imageVolumeWindowsWrittenCounter)
+	if !strings.Contains(s, "$ts.RemoveAt(0)") || !strings.Contains(s, "($c-$cs[0])/$span") {
+		t.Fatal("windows quiesce gate does not average writes over the trailing hold window")
+	}
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		return
+	}
+	g := quiesceGate{ThresholdBytesPerSecond: 1000000, Hold: 300 * time.Millisecond, Bound: 5 * time.Second, Interval: 50 * time.Millisecond}
+	d := quiesceDiagnostics{Processes: `@()`, Files: `@()`, Defender: `'n/a'`}
+	periodic := `$script:n++; [long]([math]::Floor($script:n / 5) * 100000)`
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-Command", g.windowsScriptWith(periodic, d)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	if m, err := parseImageVolumeMeasurements(string(out)); err != nil || m["IV_QUIESCE_OK"] != "1" {
+		t.Fatalf("periodic 100 kB bursts kept windows gate closed: %s %v", out, err)
+	}
+}

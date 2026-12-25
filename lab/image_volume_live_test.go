@@ -420,6 +420,10 @@ if($got -ne $want){throw "image volume archive digest $got, want $want"}
 %s --namespace k8s.io images import --local --snapshotter %s $archive
 if($LASTEXITCODE -ne 0){throw 'image import'}
 Remove-Item -Force $archive
+$fw=[Diagnostics.Stopwatch]::StartNew()
+Write-VolumeCache -DriveLetter C
+$fw.Stop()
+"IV_IMPORT_FLUSH_US=$([long]($fw.Elapsed.Ticks/10))"
 "IV_FREE_BYTES_AFTER=$((Get-PSDrive C).Free)"
 `, psInvocation(ctr), snapshotter)
 }

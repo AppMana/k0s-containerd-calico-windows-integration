@@ -48,30 +48,38 @@ func (g quiesceGate) windowsScript(counter string) string {
 	return g.windowsScriptWith(counter, imageVolumeWindowsDiagnostics)
 }
 
-// windowsScriptWith keeps a per-process write snapshot at least Hold old, so a
-// gate that fails reports each process's write rate over the last hold
-// window, then the largest files written within Bound and Defender's state.
+// windowsScriptWith keeps a trailing Hold-length sliding window of cumulative
+// bytes written so periodic 1s NTFS writeback bursts do not reset the gate
+// when sustained write-back averages under ThresholdBytesPerSecond. It also
+// keeps a per-process write snapshot at least Hold old, so a gate that fails
+// reports each process's write rate over the last hold window, then the
+// largest files written within Bound and Defender's state.
 func (g quiesceGate) windowsScriptWith(counter string, d quiesceDiagnostics) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
 function Counter { %s }
 function Writers { $h=@{}; foreach($p in @(%s)){ $h["$($p.Name):$($p.IDProcess)"]=[double]$p.IOWriteBytesPersec }; $h }
 $threshold=[double]%d; $hold=[double]%f; $bound=[double]%f; $interval=%d
 $w=[Diagnostics.Stopwatch]::StartNew()
-$prev=[double](Counter); $prevT=$w.Elapsed.TotalSeconds; $quiet=0.0; $rate=0.0
-$snap=Writers; $snapT=$prevT; $older=$null; $olderT=0.0
+$ts=New-Object System.Collections.Generic.List[double]
+$cs=New-Object System.Collections.Generic.List[double]
+$t0=$w.Elapsed.TotalSeconds; $c0=[double](Counter)
+[void]$ts.Add($t0); [void]$cs.Add($c0)
+$ok=0; $rate=0.0
+$snap=Writers; $snapT=$t0; $older=$null; $olderT=0.0
 while($true){
   Start-Sleep -Milliseconds $interval
   $c=[double](Counter); $t=$w.Elapsed.TotalSeconds
-  $rate=($c-$prev)/($t-$prevT)
-  if($rate -lt $threshold){ $quiet+=($t-$prevT) } else { $quiet=0.0 }
-  $prev=$c; $prevT=$t
-  if($quiet -ge $hold){ "IV_QUIESCE_OK=1"; break }
-  if($t -ge $bound){ "IV_QUIESCE_OK=0"; break }
+  [void]$ts.Add($t); [void]$cs.Add($c)
+  while($ts.Count -gt 2 -and ($t-$ts[1]) -ge $hold){ $ts.RemoveAt(0); $cs.RemoveAt(0) }
+  $span=$t-$ts[0]; if($span -le 0){ $span=1e-6 }
+  $rate=($c-$cs[0])/$span
+  if($span -ge $hold -and $rate -lt $threshold){ $ok=1; "IV_QUIESCE_OK=1"; break }
+  if($t -ge $bound){ $ok=0; "IV_QUIESCE_OK=0"; break }
   if(($t-$snapT) -ge $hold){ $older=$snap; $olderT=$snapT; $snap=Writers; $snapT=$t }
 }
 "IV_QUIESCE_US=$([long]($w.Elapsed.Ticks/10))"
 "IV_QUIESCE_LAST_RATE=$([long]$rate)"
-if($quiet -lt $hold){
+if($ok -ne 1){
   if($older -eq $null){ $older=$snap; $olderT=$snapT }
   $now=Writers; $nowT=$w.Elapsed.TotalSeconds; $span=$nowT-$olderT
   $rates=foreach($k in $now.Keys){ if($older.ContainsKey($k)){ $r=($now[$k]-$older[$k])/$span; if($r -gt 0){ [pscustomobject]@{Key=$k; Rate=$r} } } }
