@@ -22,6 +22,18 @@ func TestEchoProbeSeparatesLateRepliesFromLostAndResetFlows(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
+	// A socket error thrown by the read or write itself, TimedOut included
+	// (TCP gave up retransmitting), is a broken connection: the probe closes it.
+	thrown, err := parseEchoProbe("FAIL 2026-12-05T15:24:50.599Z TimedOut\nFAIL 2026-12-05T15:30:00.000Z EOF\nRESULT ok=10 fail=2\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (echoProbe{OK: 10, Fail: 2, Reset: 2}); thrown != want {
+		t.Fatalf("got %+v, want %+v", thrown, want)
+	}
+	if _, err := parseEchoProbe("FAIL 2026-12-06T01:00:01.234Z TimedOut late=x\nRESULT ok=1 fail=1\n"); err == nil {
+		t.Fatal("a malformed late= outcome must not be counted")
+	}
 	if _, err := parseEchoProbe("FAIL 2026-12-06T01:00:01.234Z TimedOut lost\n"); err == nil {
 		t.Fatal("a probe without its RESULT line did not finish")
 	}
@@ -119,5 +131,121 @@ func TestGCBoundFollowsKubeControllersSyncPeriod(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("leakGracePeriod %q: got %s %v, want %s", leak, got, err, want)
 		}
+	}
+}
+
+func TestFelixWritesAreClassifiedAsChangesReordersAndRepeats(t *testing.T) {
+	gate := "PHASE quiet 2026-12-06T01:00:00.000Z\nPHASE churn 2026-12-06T01:03:00.000Z\nPHASE end 2026-12-06T01:06:00.000Z\n"
+	w := `WorkloadId:"default/hc-windows", EndpointId:"eth0"}`
+	apply := func(at string) string {
+		return at + ` [INFO][1] felix/endpoint_mgr.go 647: Applying endpoint rules endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", ` + w
+	}
+	rule := func(at, addrs string) string {
+		return at + ` [DEBUG][1] felix/endpoint_mgr.go 652: Complete set of rules to be applied endpointId="ep-a" id=proto.WorkloadEndpointID{OrchestratorId:"k8s", ` + w +
+			` rule=&{Type:ACL Id: Protocol:6 Action:Allow Direction:Out RemoteAddresses:` + addrs + ` RemotePorts:9000 Priority:1000}`
+	}
+	felix := strings.Join([]string{
+		apply("2026-12-06 01:03:01.000"), rule("2026-12-06 01:03:01.000", "10.0.0.1"), // first write: a change
+		apply("2026-12-06 01:03:05.000"), rule("2026-12-06 01:03:05.000", "10.0.0.1,10.0.0.2"), // change, 4 s later
+		apply("2026-12-06 01:03:05.080"), rule("2026-12-06 01:03:05.080", "10.0.0.2,10.0.0.1"), // same set reordered, 80 ms later
+		apply("2026-12-06 01:03:09.000"), rule("2026-12-06 01:03:09.000", "10.0.0.2,10.0.0.1"), // byte-identical repeat
+	}, "\n")
+	got, err := classifyFelixWrites(gate, felix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]writeClasses{"default/hc-windows": {Writes: 4, Changes: 2, Reorders: 1, Repeats: 1,
+		Gaps: []time.Duration{4 * time.Second, 80 * time.Millisecond, 3920 * time.Millisecond}}}
+	if !reflect.DeepEqual(got["churn"], want) {
+		t.Fatalf("got %+v, want %+v", got["churn"], want)
+	}
+	if _, err := classifyFelixWrites(gate, apply("2026-12-06 01:03:01.000")); err == nil {
+		t.Fatal("a write without its debug rule lines cannot be classified")
+	}
+}
+
+func TestACLRewriteDefaultsCompareSetPolicyMembersAgainstTheFelixWrite(t *testing.T) {
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_METHODS", "")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_COUNT", "")
+	methods, count, err := aclRewriteMethods()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"v1-changed", "setpolicy-members/v2", "setpolicy-members/v1"}
+	if !reflect.DeepEqual(methods, want) || count != 400 {
+		t.Fatalf("methods %v count %d, want %v 400", methods, count, want)
+	}
+}
+
+func TestSetPolicyHoldFollowsItsMembersMethod(t *testing.T) {
+	for method, want := range map[string]string{
+		"setpolicy-members/v1":    "setpolicy-hold/v1",
+		"setpolicy-members/v2":    "setpolicy-hold/v2",
+		"setpolicy-members-v4/v2": "setpolicy-hold-v4/v2",
+		"v1-changed":              "",
+		"v2-update":               "",
+	} {
+		if got := setPolicyHoldFor(method); got != want {
+			t.Errorf("setPolicyHoldFor(%q) = %q, want %q", method, got, want)
+		}
+	}
+}
+
+func TestSetPolicyArgsDefaultToBothFamiliesAndTheLargestLiveRule(t *testing.T) {
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_FAMILIES", "")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "")
+	args, err := setPolicyArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"-set-families", "4,6", "-set-size", "17"}; !reflect.DeepEqual(args, want) {
+		t.Fatalf("args %v, want %v", args, want)
+	}
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_FAMILIES", "4")
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "64")
+	if args, err = setPolicyArgs(); err != nil || !reflect.DeepEqual(args, []string{"-set-families", "4", "-set-size", "64"}) {
+		t.Fatalf("args %v %v", args, err)
+	}
+	t.Setenv("LABCONTAINERS_WINDOWS_ACL_REWRITE_SET_SIZE", "0")
+	if _, err = setPolicyArgs(); err == nil {
+		t.Fatal("accepted a set size of 0")
+	}
+}
+
+func TestSetPolicyHoldControlNeedsMembershipEnforced(t *testing.T) {
+	good := map[string]reach{"old": {OK: 0, No: 50}, "overlap": {OK: 50, No: 0}, "new": {OK: 0, No: 50}}
+	if err := setPolicyHoldControl(good); err != nil {
+		t.Fatalf("enforced membership rejected: %v", err)
+	}
+	for name, r := range map[string]map[string]reach{
+		"peer allowed before it joined": {"old": {OK: 1, No: 49}, "overlap": {OK: 50}, "new": {No: 50}},
+		"peer denied while a member":    {"old": {No: 50}, "overlap": {OK: 49, No: 1}, "new": {No: 50}},
+		"peer allowed after it left":    {"old": {No: 50}, "overlap": {OK: 50}, "new": {OK: 1, No: 49}},
+		"no attempts while a member":    {"old": {No: 50}, "overlap": {}, "new": {No: 50}},
+		"no attempts before":            {"old": {}, "overlap": {OK: 50}, "new": {No: 50}},
+	} {
+		if err := setPolicyHoldControl(r); err == nil {
+			t.Errorf("%s: accepted %+v", name, r)
+		}
+	}
+}
+
+func TestCountFelixSetPolicyUpdatesByPhase(t *testing.T) {
+	gate := strings.Join([]string{
+		"PHASE quiet 2026-12-14T23:00:00.000Z",
+		"PHASE churn 2026-12-14T23:03:00.000Z",
+		"PHASE end 2026-12-14T23:06:00.000Z",
+	}, "\n")
+	felix := strings.Join([]string{
+		`2026-12-14 22:59:59.500 [INFO][1] endpoint_mgr.go 170: Adding HCN SetPolicies count=2 network="Calico"`,
+		`2026-12-14 23:03:04.120 [INFO][1] setpolicy_mgr.go 175: Updating HCN SetPolicies count=1 network="Calico"`,
+		`2026-12-14 23:03:08.450 [INFO][1] setpolicy_mgr.go 175: Updating HCN SetPolicies count=1 network="Calico"`,
+	}, "\n")
+	got, err := countFelixSetPolicyUpdates(gate, felix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["quiet"] != 0 || got["churn"] != 2 {
+		t.Fatalf("got %+v, want quiet=0 churn=2", got)
 	}
 }

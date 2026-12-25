@@ -357,7 +357,9 @@ func qualifyK0sWindowsNetworkModeWith(t *testing.T, wan, upgradeBaseline bool, g
 		wctx, done := context.WithTimeout(ctx, duration)
 		defer done()
 		for {
-			out, err := node.Commands().Exec(wctx, args...)
+			attemptCtx, attemptDone := context.WithTimeout(wctx, 30*time.Second)
+			out, err := node.Commands().Exec(attemptCtx, args...)
+			attemptDone()
 			if err == nil {
 				return out
 			}
@@ -472,6 +474,21 @@ cp /mnt/qualification/linux-*.tar /var/lib/k0s/images/
 			t.Fatal(err)
 		}
 	}
+	aksSKU, err := aksRegistryToggle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aksSKU != "" {
+		if err := applyAKSRegistry(aksSKU, func(script string) (string, error) {
+			result := exec(windows, 5*time.Minute, psArgs(script)...)
+			if result.ExitCode != 0 {
+				return "", fmt.Errorf("%s %s", result.Stdout, result.Stderr)
+			}
+			return string(result.Stdout), nil
+		}, rebootWindows, t.Logf); err != nil {
+			t.Fatal(err)
+		}
+	}
 	windowsDigest := run(windows, psArgs(`$v=@(Get-Volume -FileSystemLabel LCQUAL); if($v.Count -ne 1){throw 'expected one media volume'}; $hash=Get-FileHash -Algorithm SHA256 -LiteralPath ($v[0].DriveLetter+':\k0s.exe'); '{0} k0s.exe' -f $hash.Hash`)...)
 	if err := verifyQualificationDigest(tuple.WindowsBinary, string(windowsDigest)); err != nil {
 		t.Fatal(err)
@@ -525,11 +542,11 @@ iptables -t nat -A POSTROUTING -s 192.0.2.0/24 -o eth0 -j MASQUERADE
 		return &native.ImageSpec{Image: repo, Version: "pinned@sha256:" + digest}
 	}
 	images := &native.ClusterImages{DefaultPullPolicy: "Never",
-		// k0s v1.37.2+k0s.1 defaults for pause and CoreDNS, as their
+		// k0s v1.37.4+k0s.0 defaults for pause and CoreDNS, as their
 		// linux/amd64 and Windows Server 2022 members. The Calico and
 		// kube-proxy images come from the release lock.
 		Pause:   image("quay.io/k0sproject/pause", "3fd84d58de3c3c61df545c1597fb76427a014a60778538225776e619214e8e90"),
-		CoreDNS: image("quay.io/k0sproject/coredns", "0ddab76bb73fd71311482fa40b77c67b7d4f4630b5538fe6702062c797dd08dd"),
+		CoreDNS: image("quay.io/k0sproject/coredns", "dea9a8742b34c8ef2e06347175f5dc14596b714a85e9d4d44131197667e6f2b4"),
 		Windows: &native.WindowsImageSpec{Pause: image("registry.k8s.io/pause", "fdc4b10480e0e8e97829b075ff7649b4ffadae1c97d35e608212dc526b82d4d0")},
 	}
 	if err := applyQualificationImages(images); err != nil {
@@ -807,10 +824,27 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 		// A gate runs timed phases (the ACL churn gate holds probes for two
 		// 180 s phases), so it gets its own deadline, not run's per-command one.
 		gateCtx, gateDone := context.WithTimeout(ctx, 20*time.Minute)
+		defer gateDone()
+		if gate == aclChurnGate {
+			setProductionIPCooldown(t, ctx, linux, run)
+			enableWindowsFelixDebug(t, ctx, linux)
+		}
+		var stopFelix func() ([]byte, error)
+		if gate == aclChurnGate {
+			var ferr error
+			if stopFelix, ferr = followWindowsFelix(gateCtx, linux); ferr != nil {
+				t.Fatal(ferr)
+			}
+		}
 		out, err := linux.Commands().Exec(gateCtx, "bash", "/tmp/"+gate)
-		gateDone()
 		t.Log(string(out))
 		if gate == aclChurnGate {
+			logs, ferr := stopFelix()
+			if ferr != nil {
+				t.Errorf("felix log: %v", ferr)
+			} else {
+				reportFelixWrites(t, out, logs)
+			}
 			verifyChurnIPAMLeftovers(t, ctx, linux, run)
 		}
 		if err != nil {
@@ -926,6 +960,13 @@ $stage | ConvertTo-Json -Compress`, externalRuntime.Version, externalRuntime.Arc
 			// Prefix replacement or crash recovery can rebind HNS after the
 			// earlier WAN checks. Direct LAN consumer success does not prove
 			// the ToR learned the new prefixes or can still reach the pods.
+			// After a hard Windows crash, IPv6 mesh readback can complete
+			// before node-service.ps1's 30s Invoke-BgpPeerReconnectIfNeeded
+			// cycle finishes reconnecting passive IPv4 BGP peers and
+			// installing remote pod routes into ActiveStore.
+			wait(windows, 2*time.Minute, psArgs(`if((Get-Service RemoteAccess).Status -ne 'Running'){throw 'RemoteAccess not running'}
+$peers=@(Get-BgpPeer); if($peers.Count -eq 0 -or @($peers | Where-Object { $_.ConnectivityStatus -ne 'Connected' }).Count -gt 0){throw 'BGP peers still converging'}
+if(@(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -like '10.244.*' -and $_.NextHop -ne '0.0.0.0' }).Count -eq 0){throw 'remote IPv4 pod route not yet installed'}`)...)
 			wait(linux, 5*time.Minute, "k0s", "kubectl", "wait", "--for=condition=Ready", "pod/hc-linux", "pod/hc-windows", "--timeout=10s")
 			health("post-consumer WAN convergence", true)
 			verifyToR()
